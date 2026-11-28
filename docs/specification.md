@@ -1058,19 +1058,21 @@ image_len(count) = 51 + 45 + 195 * count + 16
 | tag | 16 |
 | `MIN_IMAGE_LEN` — an empty store's image | 112 |
 | maximum accounts | 65,536 |
-| cap image — `image_len(65536)` | 12,779,632 |
+| records at the account cap, no meta section | 12,779,632 |
+| meta section cap | 65,536 |
+| `MAX_IMAGE_LEN`, the cap image | 12,845,168 |
 | one derived account | 307 |
 | two accounts | 502 |
 
 A version-3 image is `112 + 178 * count`, so an image holding one record is 290 bytes there. `MIN_IMAGE_LEN` is the same 112 for both, because it carries no record term. It is the value the header read reports as the minimum of its length range; it is not a floor the parser enforces, and an image shorter than 112 bytes is refused as corrupt by the framing checks rather than as out of range.
 
-An image longer than 12,779,632 bytes is refused as a range error before anything else. The snapshot's length is also checked against that ceiling from its `stat` before the file is read; that earlier check reports the same error name with the same range, 112 to 12,779,632.
+An image longer than 12,845,168 bytes is refused as a range error before anything else. The snapshot's length is also checked against that ceiling from its `stat` before the file is read; that earlier check reports the same error name with the same range, 112 to 12,845,168. The ceiling is the records at the account cap plus the meta section's 64 KiB cap, so the gate admits every legal image and refuses nothing smaller.
 
 ### What the parser refuses, in order
 
 Header stage, before any key is derived:
 
-1. total length above 12,779,632 — range error naming `keystore image length`.
+1. total length above 12,845,168 — range error naming `keystore image length`.
 2. fewer than 16 bytes for the tag — corrupt at `tag`.
 3. `magic` not `MCMKSTOR` — corrupt at `magic`, offset 0.
 4. `version` not 4 and not 3 — unsupported version, carrying the version read, the version written, and, for a version-1 or version-2 file, that file's first account.

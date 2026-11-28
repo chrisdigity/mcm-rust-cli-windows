@@ -190,7 +190,7 @@ use crate::error::{Error, Result};
 use crate::secret::Secret;
 
 pub use crypt::{Kdf, KEY_LEN, NONCE_SEED_LEN, SALT_LEN};
-pub use format::{Figures, Pending};
+pub use format::{Figures, MetaKey, Pending};
 pub use medium::{Call, Disk, Instrumented, Medium};
 pub use sign::{KeyAccess, SpendSignature};
 pub use spend::SpendAddresses;
@@ -853,7 +853,8 @@ impl<M: Medium> Keystore<M> {
         let Some(slot) = slots.get(tag) else {
             return Ok(None);
         };
-        let name = match meta.get(tag).and_then(|entries| entries.get(&format::META_KEY_DISPLAY_NAME)) {
+        let key = MetaKey::Standard(format::META_KEY_DISPLAY_NAME);
+        let name = match meta.get(tag).and_then(|entries| entries.get(&key)) {
             None => None,
             Some(bytes) => Some(validate_display_name(bytes)?),
         };
@@ -1373,7 +1374,7 @@ impl<M: Medium> Keystore<M> {
     /// commit refusals.
     pub fn set_display_name(&mut self, tag: &Tag, name: &[u8]) -> Result<Durable> {
         let name = validate_display_name(name)?;
-        self.set_meta_value(tag, format::META_KEY_DISPLAY_NAME, name.into_bytes())
+        self.set_meta_value(tag, MetaKey::Standard(format::META_KEY_DISPLAY_NAME), name.into_bytes())
     }
 
     /// Remove the display name of the account under `tag`, durably. The
@@ -1386,7 +1387,7 @@ impl<M: Medium> Keystore<M> {
     /// `Error::NoSuchAccount` for a tag the store does not hold; the usual
     /// commit refusals.
     pub fn clear_display_name(&mut self, tag: &Tag) -> Result<Durable> {
-        self.remove_meta_value(tag, format::META_KEY_DISPLAY_NAME)
+        self.remove_meta_value(tag, &MetaKey::Standard(format::META_KEY_DISPLAY_NAME))
     }
 
     /// The display name of the account under `tag`, if it has one. Reads
@@ -1403,7 +1404,8 @@ impl<M: Medium> Keystore<M> {
         if !slots.contains_key(tag) {
             return Err(Error::NoSuchAccount);
         }
-        match meta.get(tag).and_then(|entries| entries.get(&format::META_KEY_DISPLAY_NAME)) {
+        let key = MetaKey::Standard(format::META_KEY_DISPLAY_NAME);
+        match meta.get(tag).and_then(|entries| entries.get(&key)) {
             None => Ok(None),
             Some(bytes) => Ok(Some(validate_display_name(bytes)?)),
         }
@@ -1412,7 +1414,7 @@ impl<M: Medium> Keystore<M> {
     /// One ordinary commit that sets one meta entry, then the same entry in
     /// memory. A tag the store does not hold is refused: orphans are a
     /// read-and-preserve phenomenon, never something this writer creates.
-    fn set_meta_value(&mut self, tag: &Tag, key: u16, value: Vec<u8>) -> Result<Durable> {
+    fn set_meta_value(&mut self, tag: &Tag, key: MetaKey, value: Vec<u8>) -> Result<Durable> {
         let (generation, slots, meta) = self.live()?;
         if !slots.contains_key(tag) {
             return Err(Error::NoSuchAccount);
@@ -1425,7 +1427,7 @@ impl<M: Medium> Keystore<M> {
         })?;
         let image = {
             let mut next = meta.clone();
-            next.entry(*tag).or_default().insert(key, value.clone());
+            next.entry(*tag).or_default().insert(key.clone(), value.clone());
             self.seal(&Self::records_with(slots, None, None), &next, next_gen)?
         };
         let durable = self.commit(&image)?;
@@ -1441,7 +1443,7 @@ impl<M: Medium> Keystore<M> {
 
     /// One ordinary commit that removes one meta entry, pruning the account
     /// when it holds nothing else, then the same removal in memory.
-    fn remove_meta_value(&mut self, tag: &Tag, key: u16) -> Result<Durable> {
+    fn remove_meta_value(&mut self, tag: &Tag, key: &MetaKey) -> Result<Durable> {
         let (generation, slots, meta) = self.live()?;
         if !slots.contains_key(tag) {
             return Err(Error::NoSuchAccount);
@@ -1455,7 +1457,7 @@ impl<M: Medium> Keystore<M> {
         let image = {
             let mut next = meta.clone();
             if let Some(entries) = next.get_mut(tag) {
-                entries.remove(&key);
+                entries.remove(key);
                 if entries.is_empty() {
                     next.remove(tag);
                 }
@@ -1467,7 +1469,7 @@ impl<M: Medium> Keystore<M> {
             let (g, _, meta) = self.live_mut()?;
             *g = next_gen;
             if let Some(entries) = meta.get_mut(tag) {
-                entries.remove(&key);
+                entries.remove(key);
                 if entries.is_empty() {
                     meta.remove(tag);
                 }
@@ -1476,6 +1478,72 @@ impl<M: Medium> Keystore<M> {
         })();
         self.poison_on(applied)?;
         Ok(durable)
+    }
+
+    /// Store one custom key's value under `tag`, durably, replacing any
+    /// value the name already had (last-wins). The custom space needs no
+    /// coordination with this repository: the name is printable ASCII
+    /// (`0x21..=0x7E`), 1..=255 bytes, case-sensitive, and the value is
+    /// opaque bytes bounded by the meta section's 64 KiB cap. Its validation
+    /// is the owner's problem.
+    ///
+    /// A standard key is refused here on purpose: standard keys are
+    /// touchable only through their typed accessors
+    /// ([`Self::set_display_name`]), so their validation cannot be bypassed.
+    ///
+    /// # Errors
+    ///
+    /// `Error::StandardMetaKey` for a [`MetaKey::Standard`];
+    /// `Error::NoSuchAccount` for a tag the store does not hold; the
+    /// custom-name refusals for a name the frame refuses; `Error::Range`
+    /// when the value would push the meta section past its cap; the usual
+    /// commit refusals.
+    pub fn set_meta(&mut self, tag: &Tag, key: &MetaKey, value: &[u8]) -> Result<Durable> {
+        let owned = match key {
+            MetaKey::Custom(name) => {
+                format::validate_custom_name(name)?;
+                MetaKey::Custom(name.clone())
+            }
+            MetaKey::Standard(_) => return Err(Error::StandardMetaKey),
+        };
+        self.set_meta_value(tag, owned, value.to_vec())
+    }
+
+    /// Remove one custom key under `tag`, durably. Removing a key that is
+    /// not set commits the removal anyway, because a metadata edit is an
+    /// ordinary commit and the resulting state is the same.
+    ///
+    /// A standard key is refused, as in [`Self::set_meta`]; a standard
+    /// key's removal goes through its typed accessor
+    /// ([`Self::clear_display_name`]).
+    ///
+    /// # Errors
+    ///
+    /// `Error::StandardMetaKey` for a [`MetaKey::Standard`];
+    /// `Error::NoSuchAccount` for a tag the store does not hold; the usual
+    /// commit refusals.
+    pub fn remove_meta(&mut self, tag: &Tag, key: &MetaKey) -> Result<Durable> {
+        if matches!(key, MetaKey::Standard(_)) {
+            return Err(Error::StandardMetaKey);
+        }
+        self.remove_meta_value(tag, key)
+    }
+
+    /// The value stored under any key, including standard ids this build
+    /// does not assign: a newer build's entries are bytes like any other.
+    /// The value is returned as stored, with no registry validation: this is
+    /// the diagnostic reader.
+    ///
+    /// # Errors
+    ///
+    /// `Error::NoSuchAccount` for a tag the store does not hold; the store's
+    /// own read refusals.
+    pub fn meta_value(&self, tag: &Tag, key: &MetaKey) -> Result<Option<Vec<u8>>> {
+        let (_, slots, meta) = self.live()?;
+        if !slots.contains_key(tag) {
+            return Err(Error::NoSuchAccount);
+        }
+        Ok(meta.get(tag).and_then(|entries| entries.get(key)).cloned())
     }
 
     /// Consume the handle into its records: the only path by which key

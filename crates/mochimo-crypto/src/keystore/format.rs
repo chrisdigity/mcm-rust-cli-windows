@@ -37,10 +37,16 @@
 //!     meta_count u16
 //!     repeated meta_count times, sorted by tag ascending:
 //!       tag[20] | entry_count u16
-//!       repeated entry_count times, sorted by key ascending:
-//!         key u16 | value_len u16 | value[value_len]
-//!     A tag here with no record above it is orphaned metadata; it is
-//!     preserved verbatim on every rewrite.
+//!       repeated entry_count times, every standard id ascending, then
+//!       every custom name byte-ascending:
+//!         standard: key u16 (0x0001..=0xFEFF)
+//!                 | value_len u16 | value[value_len]
+//!         custom:   key u16 = 0xFF00 + name length
+//!                 | name[name length] (printable ASCII 0x21..=0x7E)
+//!                 | value_len u16 | value[value_len]
+//!     Every entry self-delimits from its key bytes, so an unknown anything
+//!     is preserved verbatim on every rewrite. A tag here with no record
+//!     above it is orphaned metadata; it is preserved the same way.
 //!
 //! AEAD TAG, 16 bytes: Poly1305 over the ciphertext with the header as AAD.
 //! (Not a record's `tag[20]`, which is an account identifier.)
@@ -96,23 +102,29 @@
 //!
 //! # The meta key registry
 //!
-//! A meta entry's `key u16` is either a standard id, `0x0001..=0xFEFF`,
-//! governed by the registry below, or, from the next format feature, a
-//! custom string key in `0xFF00..=0xFFFF`. The registry is documented in
-//! `docs/specification.md` and mirrored here; an id is claimed by a PR that
-//! updates both, and review is the collision guard. Founding rule:
-//! behavior-gating state lives in the record, presentation state lives in
-//! meta. Keys never bump the format version; entry frame shapes, record
-//! geometry and header changes do.
+//! A meta entry's key is either a standard id, `0x0001..=0xFEFF`, governed
+//! by the registry below, or a custom string key: `0xFF00` plus the name's
+//! length, with the name inline as printable ASCII (`0x21..=0x7E`), 1..=255
+//! bytes, case-sensitive. The custom space needs no coordination with this
+//! repository, no documentation PR and no version bump, ever; its values are
+//! opaque bytes bounded by the section cap, its validation is the owner's
+//! problem, and collisions inside it are the users' coordination problem.
+//! The registry is documented in `docs/specification.md` and mirrored here;
+//! an id is claimed by a PR that updates both, and review is the collision
+//! guard. Founding rule: behavior-gating state lives in the record,
+//! presentation state lives in meta. Keys never bump the format version;
+//! entry frame shapes, record geometry and header changes do.
 //!
 //! | key | assigned to | value |
 //! | --- | --- | --- |
 //! | 1 | display name | strict UTF-8, no NUL, no C0/C1 control byte, no
 //!   trimming, 1..=128 bytes, empty refused; the cap is this registry's |
 //!
-//! An id this build does not know is preserved verbatim on every rewrite
+//! A key this build does not know is preserved verbatim on every rewrite
 //! and readable by any caller; standard keys are written only through their
-//! typed accessors, so their validation cannot be bypassed.
+//! typed accessors, so their validation cannot be bypassed. The whole meta
+//! section is capped at [`MAX_META_SECTION_LEN`] (64 KiB), checked during
+//! parse and encode as `Range`.
 //!
 //! A reservation's signed transaction is not stored: WOTS+ signing is
 //! deterministic, so it can be rebuilt from the store, the key and the wire
@@ -196,11 +208,15 @@ pub(crate) const TRAILER_LEN: usize = crypt::TAG_LEN;
 /// The most accounts one snapshot holds. The cap exists so `count` from an
 /// untrusted file bounds the allocation.
 pub(crate) const MAX_ACCOUNTS: usize = 1 << 16;
-/// The longest image `read_header` admits: `image_len(MAX_ACCOUNTS)`,
-/// written out as its own sum so the two can be checked against each other
+/// The longest image `read_header` admits: the records at the account cap
+/// with the meta section at its own cap, written out as its own sum so the
+/// two can be checked against each other
 /// (`max_image_len_is_the_cap_image_and_one_record_more_is_refused`).
-pub(crate) const MAX_IMAGE_LEN: usize =
-    HEADER_LEN + BODY_HEADER_LEN + MAX_ACCOUNTS * RECORD_LEN + TRAILER_LEN;
+pub(crate) const MAX_IMAGE_LEN: usize = HEADER_LEN
+    + BODY_HEADER_LEN
+    + MAX_ACCOUNTS * RECORD_LEN
+    + MAX_META_SECTION_LEN
+    + TRAILER_LEN;
 /// The shortest image either read version produces: `image_len(0)`, an empty
 /// store. `read_header` reports it as the `min` of its length `Range`.
 pub(crate) const MIN_IMAGE_LEN: usize = HEADER_LEN + BODY_HEADER_LEN + TRAILER_LEN;
@@ -219,14 +235,61 @@ pub(crate) const META_KEY_DISPLAY_NAME: u16 = 1;
 /// The display name's cap, declared by the registry. The typed accessor
 /// enforces it; the parser never reads a value's meaning.
 pub(crate) const DISPLAY_NAME_MAX_BYTES: usize = 128;
+/// The first key of the custom space, and its invalid form: the low byte is
+/// the name's length, so `0xFF00` would name zero bytes.
+pub(crate) const META_KEY_CUSTOM_BASE: u16 = 0xFF00;
+/// The meta section's cap, in bytes, checked during parse and encode. The
+/// maximum image length grows by exactly this.
+pub(crate) const MAX_META_SECTION_LEN: usize = 1 << 16;
 
-/// The meta state, keyed by tag: per account, the entries keyed by standard
-/// id. Includes tags with no record (orphaned metadata), which are preserved
-/// verbatim on every rewrite. Key [`META_KEY_DISPLAY_NAME`] is written only
-/// through the keystore's typed accessor; every other id is preserved as
-/// parsed. An account with no entries holds no map entry, so an account with
-/// no name is omitted from the encoded section.
-pub(crate) type Meta = BTreeMap<Tag, BTreeMap<u16, Vec<u8>>>;
+/// A meta entry's key: a standard id from the registry, or a custom
+/// string-named key from the space that needs no coordination.
+///
+/// The order is the section's canonical order: every standard entry (ids
+/// ascending) precedes every custom entry (names byte-ascending), which the
+/// derived [`Ord`] gives through the variant order. Names are printable
+/// ASCII, so byte order and character order agree.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MetaKey {
+    /// A registry id, `0x0001..=0xFEFF`. Written only through its typed
+    /// accessor; the generic writer refuses it.
+    Standard(u16),
+    /// A custom key's name: printable ASCII (`0x21..=0x7E`), 1..=255 bytes,
+    /// case-sensitive. Any application may use it, with no registry, no
+    /// documentation PR and no version bump.
+    Custom(String),
+}
+
+/// A custom key's name, checked against the frame's own rule: printable
+/// ASCII (`0x21..=0x7E`), 1..=255 bytes. Case-sensitive: the check compares
+/// nothing, it only admits.
+pub(crate) fn validate_custom_name(name: &str) -> Result<()> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 255 {
+        return Err(Error::Range {
+            what: "custom meta key name length",
+            min: 1,
+            max: 255,
+            got: bytes.len() as u64,
+        });
+    }
+    if !bytes.iter().all(|&b| (0x21..=0x7E).contains(&b)) {
+        return Err(Error::InvalidMetaKeyName {
+            why: "it holds a byte outside printable ASCII 0x21..=0x7E (a space is outside; a \
+                  name is not a sentence)",
+        });
+    }
+    Ok(())
+}
+
+/// The meta state, keyed by tag: per account, the entries keyed by
+/// [`MetaKey`], in the map's own canonical order. Includes tags with no
+/// record (orphaned metadata), which are preserved verbatim on every
+/// rewrite. [`MetaKey::Standard`] ids are written only through their typed
+/// accessors; every key is preserved as parsed. An account with no entries
+/// holds no map entry, so an account with no metadata is omitted from the
+/// encoded section.
+pub(crate) type Meta = BTreeMap<Tag, BTreeMap<MetaKey, Vec<u8>>>;
 
 /// The two figures of a reserved spend stored beside its digest (version 4
 /// and later). Not secret. Both are the plan's inputs to `SpendPlan::new`:
@@ -309,8 +372,13 @@ pub(crate) fn meta_len(meta: &Meta) -> usize {
     let mut len = 2; // meta_count u16
     for entries in meta.values() {
         len += ADDR_TAG_LEN + 2; // tag + entry_count u16
-        for value in entries.values() {
-            len += 2 + 2 + value.len(); // key u16 + value_len u16 + value
+        for (key, value) in entries {
+            // key u16 + value_len u16 + value, plus a custom key's inline
+            // name, which the frame carries between the key and the length.
+            len += 2 + 2 + value.len();
+            if let MetaKey::Custom(name) = key {
+                len += name.len();
+            }
         }
     }
     len
@@ -378,6 +446,14 @@ pub(crate) fn encode(
         got: records.len() as u64,
     })?;
     let meta_len = meta_len(meta);
+    if meta_len > MAX_META_SECTION_LEN {
+        return Err(Error::Range {
+            what: "meta section length",
+            min: 0,
+            max: MAX_META_SECTION_LEN as u64,
+            got: meta_len as u64,
+        });
+    }
     if meta.len() > u16::MAX as usize {
         return Err(Error::Range {
             what: "meta section account count",
@@ -551,19 +627,34 @@ pub(crate) fn encode(
                 // Key 0 is invalid by the registry's own definition; the map
                 // is built by parse or by typed accessors, so a zero here is
                 // a writer bug, not hostile input.
-                if *key == 0 {
-                    return Err(Error::Corrupt {
-                        what: "meta key is 0",
-                        offset: meta_offset,
-                    });
-                }
+                let key_id = match key {
+                    MetaKey::Standard(id) => {
+                        if *id == 0 {
+                            return Err(Error::Corrupt {
+                                what: "meta key is 0",
+                                offset: meta_offset,
+                            });
+                        }
+                        *id
+                    }
+                    MetaKey::Custom(name) => {
+                        // The frame's own rule, checked here as well as in
+                        // the accessor, so a hand-built map cannot seal a
+                        // name the parser would refuse.
+                        validate_custom_name(name)?;
+                        META_KEY_CUSTOM_BASE + name.len() as u16
+                    }
+                };
                 let len = u16::try_from(value.len()).map_err(|_| Error::Range {
                     what: "meta value length",
                     min: 0,
                     max: u16::MAX as u64,
                     got: value.len() as u64,
                 })?;
-                image.extend_from_slice(&key.to_le_bytes());
+                image.extend_from_slice(&key_id.to_le_bytes());
+                if let MetaKey::Custom(name) = key {
+                    image.extend_from_slice(name.as_bytes());
+                }
                 image.extend_from_slice(&len.to_le_bytes());
                 image.extend_from_slice(value);
             }
@@ -1062,20 +1153,33 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
 }
 
 /// Parses the meta section from the cursor: a count of accounts with
-/// metadata, then per account the tag, an entry count, and entries of
-/// `key u16 | value_len u16 | value[value_len]`. The section is absent when
-/// the body ends at the last record. An empty rest therefore means an empty
-/// map, not a refusal.
+/// metadata, then per account the tag, an entry count, and entries. A
+/// standard entry is `key u16 | value_len u16 | value[value_len]`; a custom
+/// entry's key is `0xFF00 + name length`, the name bytes follow the key, and
+/// then the same value frame. The section is absent when the body ends at
+/// the last record. An empty rest therefore means an empty map, not a
+/// refusal.
 ///
-/// Runs on authenticated bytes, so every refusal names a writer bug. The
-/// entries go into `BTreeMap`s, so last-wins resolves duplicate keys and
-/// duplicate tags, and the map rebuilds canonical order on the next rewrite,
-/// whatever order the section came in. Key 0 is refused: the registry
-/// defines it invalid, and the encoder refuses it too.
+/// The whole section is bounded by [`MAX_META_SECTION_LEN`] before anything
+/// in it is parsed: the bound is what an untrusted file's worst case costs.
+/// Runs on authenticated bytes after that, so every other refusal names a
+/// writer bug. The entries go into `BTreeMap`s, so last-wins resolves
+/// duplicate keys and duplicate tags, and the map rebuilds canonical order
+/// on the next rewrite, whatever order the section came in. Key 0 and the
+/// zero-length custom key are refused: the registry defines both invalid.
 fn parse_meta(c: &mut Cursor<'_>) -> Result<Meta> {
     let mut meta = Meta::new();
     if c.rest.is_empty() {
         return Ok(meta);
+    }
+    let section_len = c.rest.len();
+    if section_len > MAX_META_SECTION_LEN {
+        return Err(Error::Range {
+            what: "meta section length",
+            min: 0,
+            max: MAX_META_SECTION_LEN as u64,
+            got: section_len as u64,
+        });
     }
     let count = u16::from_le_bytes(*c.take::<2>("meta section account count")?);
     for _ in 0..count {
@@ -1083,13 +1187,38 @@ fn parse_meta(c: &mut Cursor<'_>) -> Result<Meta> {
         let entry_count = u16::from_le_bytes(*c.take::<2>("meta section entry count")?);
         let entries = meta.entry(tag).or_default();
         for _ in 0..entry_count {
-            let key = u16::from_le_bytes(*c.take::<2>("meta section key")?);
-            if key == 0 {
-                return Err(Error::Corrupt {
-                    what: "meta key is 0",
-                    offset: c.offset,
-                });
-            }
+            let key_id = u16::from_le_bytes(*c.take::<2>("meta section key")?);
+            let key = match key_id {
+                0 => {
+                    return Err(Error::Corrupt {
+                        what: "meta key is 0",
+                        offset: c.offset,
+                    })
+                }
+                META_KEY_CUSTOM_BASE..=u16::MAX => {
+                    let name_len = (key_id - META_KEY_CUSTOM_BASE) as usize;
+                    if name_len == 0 {
+                        return Err(Error::Corrupt {
+                            what: "custom meta key name length is 0",
+                            offset: c.offset,
+                        });
+                    }
+                    let name = c.take_slice(name_len, "custom meta key name")?;
+                    let name = core::str::from_utf8(name).map_err(|_| Error::Corrupt {
+                        what: "custom meta key name is not UTF-8",
+                        offset: c.offset,
+                    })?;
+                    validate_custom_name(name).map_err(|e| match e {
+                        Error::InvalidMetaKeyName { .. } => Error::Corrupt {
+                            what: "custom meta key name holds a byte outside printable ASCII",
+                            offset: c.offset,
+                        },
+                        other => other,
+                    })?;
+                    MetaKey::Custom(name.to_owned())
+                }
+                id => MetaKey::Standard(id),
+            };
             let len = u16::from_le_bytes(*c.take::<2>("meta section value length")?);
             let value = c.take_slice(len as usize, "meta section value")?;
             entries.insert(key, value.to_vec());
@@ -1964,6 +2093,16 @@ mod tests {
     const V5_NAMED_SNAPSHOT: &[u8; 340] =
         include_bytes!("../../testdata/keystore_v5_named_snapshot.bin");
 
+    /// [`V5_NAMED_SNAPSHOT`] with three custom keys added through
+    /// `set_meta`, one commit each: "A-priority" -> "high", "app-data" ->
+    /// bytes `01 02 03 FF` (opaque, non-UTF-8 on purpose), "z-label" ->
+    /// "last". 391 bytes = the bare store plus its 84-byte meta section:
+    /// the count, one account frame, the name entry, then the three custom
+    /// entries, which sort after it by name byte-ascending, each with the
+    /// name inline (`0xFF00` + name length). Generation 6.
+    const V5_CUSTOM_KEYS_SNAPSHOT: &[u8; 391] =
+        include_bytes!("../../testdata/keystore_v5_custom_keys_snapshot.bin");
+
     /// The key the captured v3 reservation was sealed under: the test
     /// harness's password and salt at `CHEAP_FOR_TESTS`. Derived once and
     /// cached. The version-5 captures are sealed under it too.
@@ -2362,13 +2501,17 @@ mod tests {
         out
     }
 
-    /// `MAX_IMAGE_LEN` is the image length at the account cap, and one record
-    /// more is refused. Checked on the length functions and the gate rather
-    /// than by building a full-size image.
+    /// `MAX_IMAGE_LEN` is the records at the account cap plus the meta
+    /// section at its cap, and one record more is refused. Checked on the
+    /// length functions and the gate rather than by building a full-size
+    /// image.
     ///
-    /// * `image_len(MAX_ACCOUNTS) == MAX_IMAGE_LEN`: the hand-written sum and
-    ///   the formula agree, including `BODY_HEADER_LEN`.
-    /// * `image_len(MAX_ACCOUNTS + 1) > MAX_IMAGE_LEN`.
+    /// * `image_len(MAX_ACCOUNTS) + MAX_META_SECTION_LEN == MAX_IMAGE_LEN`:
+    ///   the hand-written sum and the formula agree, including
+    ///   `BODY_HEADER_LEN` and the meta cap.
+    /// * `image_len(MAX_ACCOUNTS + 1) + MAX_META_SECTION_LEN > MAX_IMAGE_LEN`:
+    ///   one record more than the cap, with the meta section full, is over
+    ///   the length gate.
     /// * `read_header` lets a zeroed buffer of exactly `MAX_IMAGE_LEN` bytes
     ///   past its length gate (it then fails at the magic) and refuses one
     ///   byte more as `Range` naming both bounds.
@@ -2379,20 +2522,26 @@ mod tests {
     #[test]
     fn max_image_len_is_the_cap_image_and_one_record_more_is_refused() {
         assert_eq!(
-            image_len(MAX_ACCOUNTS),
+            image_len(MAX_ACCOUNTS).map(|len| len + MAX_META_SECTION_LEN),
             Some(MAX_IMAGE_LEN),
-            "MAX_IMAGE_LEN is not image_len(MAX_ACCOUNTS): a store at the account cap encodes \
-             and is then refused on read by the length gate. This is the defect the audit \
-             found -- the constant and the formula disagree, by BODY_HEADER_LEN \
-             ({BODY_HEADER_LEN}) when the body header is what was forgotten -- and nothing \
-             below the cap can show it"
+            "MAX_IMAGE_LEN is not the records at the account cap plus the meta section at its \
+             cap: a store at both caps encodes and is then refused on read by the length gate, \
+             or a legal image is refused as over-long. The cap's image and the hand-written sum \
+             must agree"
         );
-        let one_more =
-            image_len(MAX_ACCOUNTS + 1).expect("one record past the cap does not overflow usize");
+        let one_more = image_len(MAX_ACCOUNTS + 1)
+            .expect("one record past the cap does not overflow usize")
+            + MAX_META_SECTION_LEN;
         assert!(
             one_more > MAX_IMAGE_LEN,
-            "one record more than the cap ({one_more} bytes) is admitted by MAX_IMAGE_LEN \
-             ({MAX_IMAGE_LEN}); the cap no longer means one record more is refused"
+            "one record more than the cap with the meta section full ({one_more} bytes) is \
+             admitted by MAX_IMAGE_LEN ({MAX_IMAGE_LEN}); the cap no longer refuses one record \
+             more"
+        );
+        assert!(
+            image_len(MAX_ACCOUNTS + 1).expect("no overflow") <= MAX_IMAGE_LEN,
+            "one bare record more exceeds MAX_IMAGE_LEN: the gate would refuse a legal image \
+             that fills only the records"
         );
         assert_eq!(
             image_len(0),
@@ -2422,9 +2571,10 @@ mod tests {
              naming both bounds: {verdict:?}"
         );
         println!(
-            "  image cap: image_len({MAX_ACCOUNTS}) == MAX_IMAGE_LEN == {MAX_IMAGE_LEN}; one \
-             record more is {one_more} and refused; the gate admits exactly the cap; \
-             image_len(0) == MIN_IMAGE_LEN == {MIN_IMAGE_LEN}"
+            "  image cap: image_len({MAX_ACCOUNTS}) + MAX_META_SECTION_LEN == MAX_IMAGE_LEN == \
+             {MAX_IMAGE_LEN}; one record more with the meta section full is {one_more} and \
+             refused; the gate admits exactly the cap; image_len(0) == MIN_IMAGE_LEN == \
+             {MIN_IMAGE_LEN}"
         );
     }
 
@@ -2648,14 +2798,14 @@ mod tests {
         let accts = two_accounts();
         let orphan_tag = [0xEEu8; ADDR_TAG_LEN];
         let mut meta: Meta = Meta::new();
-        meta.insert(IMPORTED_TAG, [(META_KEY_DISPLAY_NAME, b"alpha".to_vec())].into());
+        meta.insert(IMPORTED_TAG, [(MetaKey::Standard(META_KEY_DISPLAY_NAME), b"alpha".to_vec())].into());
         meta.insert(
             orphan_tag,
             [
-                (META_KEY_DISPLAY_NAME, b"ghost".to_vec()),
+                (MetaKey::Standard(META_KEY_DISPLAY_NAME), b"ghost".to_vec()),
                 // An id this registry has not assigned: preserved, never
                 // validated, never dropped.
-                (0x00FF, vec![7u8, 8, 9]),
+                (MetaKey::Standard(0x00FF), vec![7u8, 8, 9]),
             ]
             .into(),
         );
@@ -2671,19 +2821,19 @@ mod tests {
         assert_eq!(parsed.slots.len(), 2, "records and meta are separate; the records are unchanged");
         let named = parsed.meta.get(&IMPORTED_TAG).expect("the named account's entries");
         assert_eq!(
-            named.get(&META_KEY_DISPLAY_NAME).map(Vec::as_slice),
+            named.get(&MetaKey::Standard(META_KEY_DISPLAY_NAME)).map(Vec::as_slice),
             Some(b"alpha".as_slice()),
             "the display name did not round-trip byte for byte"
         );
         assert_eq!(parsed.meta.get(&DERIVED_TAG), None, "an account with no entries holds none");
         let orphan = parsed.meta.get(&orphan_tag).expect("the orphaned tag's entries");
         assert_eq!(
-            orphan.get(&META_KEY_DISPLAY_NAME).map(Vec::as_slice),
+            orphan.get(&MetaKey::Standard(META_KEY_DISPLAY_NAME)).map(Vec::as_slice),
             Some(b"ghost".as_slice()),
             "an orphaned tag's name did not survive the parse"
         );
         assert_eq!(
-            orphan.get(&0x00FF).map(Vec::as_slice),
+            orphan.get(&MetaKey::Standard(0x00FF)).map(Vec::as_slice),
             Some([7u8, 8, 9].as_slice()),
             "an unassigned standard id's value did not survive the parse verbatim"
         );
@@ -2719,8 +2869,8 @@ mod tests {
         let accts = two_accounts();
         let orphan_tag = [0xEEu8; ADDR_TAG_LEN];
         let mut meta: Meta = Meta::new();
-        meta.insert(IMPORTED_TAG, [(META_KEY_DISPLAY_NAME, b"alpha".to_vec())].into());
-        meta.insert(orphan_tag, [(META_KEY_DISPLAY_NAME, b"ghost".to_vec())].into());
+        meta.insert(IMPORTED_TAG, [(MetaKey::Standard(META_KEY_DISPLAY_NAME), b"alpha".to_vec())].into());
+        meta.insert(orphan_tag, [(MetaKey::Standard(META_KEY_DISPLAY_NAME), b"ghost".to_vec())].into());
         let image = seal_at_with(&refs(&accts), &meta, 7);
         let meta_at = BODY_HEADER_LEN + 2 * RECORD_LEN;
 
@@ -2790,6 +2940,247 @@ mod tests {
         println!("  meta refusals: over-long body, cut value, bare count, key 0, over-long value length");
     }
 
+    /// Custom entries: the frame's two halves, the canonical order, and the
+    /// preservation proof.
+    ///
+    /// * A custom entry encodes as `key u16 = 0xFF00 + name length`, the
+    ///   name bytes, the value length and the value, and parses back to the
+    ///   same name and value.
+    /// * A section written out of order (custom entries first, names
+    ///   descending, the unassigned id between the standard ones) parses
+    ///   into the same map a canonical section produces, and a re-encode
+    ///   under the same fixed salt and nonce is byte-identical to the
+    ///   canonical image: entries sort by key on every rewrite, standard
+    ///   ids ascending then custom names byte-ascending, and unknown
+    ///   anything rides through the rewrite unchanged.
+    ///
+    /// Not under Miri: the WOTS+ key generations are too slow under the
+    /// interpreter.
+    #[cfg(not(miri))]
+    #[test]
+    fn custom_entries_round_trip_sort_on_rewrite_and_preserve_unknown_keys() {
+        let accts = two_accounts();
+        let mut meta: Meta = Meta::new();
+        meta.insert(
+            IMPORTED_TAG,
+            [
+                (MetaKey::Standard(META_KEY_DISPLAY_NAME), b"std".to_vec()),
+                // The top of the standard range: a standard id this registry
+                // has not assigned. A newer build's key looks like this.
+                (MetaKey::Standard(0xFEFF), vec![0xAB; 3]),
+                (MetaKey::Custom("app-data".to_owned()), vec![1, 2, 3, 0xFF]),
+                (MetaKey::Custom("A-priority".to_owned()), b"high".to_vec()),
+                (MetaKey::Custom("z-label".to_owned()), b"last".to_vec()),
+            ]
+            .into(),
+        );
+        let image = seal_at_with(&refs(&accts), &meta, 7);
+        let meta_at = BODY_HEADER_LEN + 2 * RECORD_LEN;
+        // count u16 + one frame (tag + entry count) + the five entries.
+        let entry_len = |name: &str, value: usize| 2 + name.len() + 2 + value;
+        let section = 2
+            + ADDR_TAG_LEN
+            + 2
+            + (2 + 2 + 3)
+            + (2 + 2 + 3)
+            + entry_len("A-priority", 4)
+            + entry_len("app-data", 4)
+            + entry_len("z-label", 4);
+        assert_eq!(
+            image.len(),
+            HEADER_LEN + BODY_HEADER_LEN + 2 * RECORD_LEN + TRAILER_LEN + section,
+            "the custom entries did not encode into the section the frame sizes sum to"
+        );
+
+        // The custom frame's plaintext bytes: the key word carries the name
+        // length, the name follows inline, then the ordinary value frame.
+        let plain = decrypted_body(&image, test_key());
+        let expected = {
+            let mut s = Vec::new();
+            s.extend_from_slice(&1u16.to_le_bytes());
+            s.extend_from_slice(&IMPORTED_TAG);
+            s.extend_from_slice(&5u16.to_le_bytes());
+            let entry = |key: u16, name: &[u8], value: &[u8], s: &mut Vec<u8>| {
+                s.extend_from_slice(&key.to_le_bytes());
+                s.extend_from_slice(name);
+                s.extend_from_slice(&(value.len() as u16).to_le_bytes());
+                s.extend_from_slice(value);
+            };
+            entry(META_KEY_DISPLAY_NAME, &[], b"std", &mut s);
+            entry(0xFEFF, &[], &[0xAB, 0xAB, 0xAB], &mut s);
+            entry(META_KEY_CUSTOM_BASE + 10, b"A-priority", b"high", &mut s);
+            entry(META_KEY_CUSTOM_BASE + 8, b"app-data", &[1, 2, 3, 0xFF], &mut s);
+            entry(META_KEY_CUSTOM_BASE + 7, b"z-label", b"last", &mut s);
+            s
+        };
+        assert_eq!(
+            &plain[meta_at..],
+            expected.as_slice(),
+            "the section is not the five entries in canonical order (standard ids ascending, \
+             then the custom names byte-ascending), with the custom frame's inline names"
+        );
+
+        let parsed = parse_with_key(&image, test_key()).expect("parse");
+        let entries = parsed.meta.get(&IMPORTED_TAG).expect("the named account's entries");
+        assert_eq!(
+            entries.get(&MetaKey::Custom("app-data".to_owned())).map(Vec::as_slice),
+            Some(&[1u8, 2, 3, 0xFF][..]),
+            "a custom entry's value did not round-trip byte for byte"
+        );
+        assert_eq!(
+            entries.get(&MetaKey::Standard(0xFEFF)).map(Vec::as_slice),
+            Some(&[0xABu8, 0xAB, 0xAB][..]),
+            "an unassigned standard id's value did not survive the parse verbatim"
+        );
+
+        // The same entries, written out of order: customs first with the
+        // names descending, the unassigned id between the standard ones.
+        // Same bytes, different order, same section length.
+        let scrambled = {
+            let mut s = Vec::new();
+            s.extend_from_slice(&1u16.to_le_bytes());
+            s.extend_from_slice(&IMPORTED_TAG);
+            s.extend_from_slice(&5u16.to_le_bytes());
+            let entry = |key: u16, name: &[u8], value: &[u8], s: &mut Vec<u8>| {
+                s.extend_from_slice(&key.to_le_bytes());
+                s.extend_from_slice(name);
+                s.extend_from_slice(&(value.len() as u16).to_le_bytes());
+                s.extend_from_slice(value);
+            };
+            entry(META_KEY_CUSTOM_BASE + 7, b"z-label", b"last", &mut s);
+            entry(META_KEY_CUSTOM_BASE + 8, b"app-data", &[1, 2, 3, 0xFF], &mut s);
+            entry(META_KEY_CUSTOM_BASE + 10, b"A-priority", b"high", &mut s);
+            entry(0xFEFF, &[], &[0xAB, 0xAB, 0xAB], &mut s);
+            entry(META_KEY_DISPLAY_NAME, &[], b"std", &mut s);
+            s
+        };
+        assert_eq!(scrambled.len(), section, "the scrambled section is not the same bytes reordered");
+        let rewritten = reseal(&image, |p| p[meta_at..].copy_from_slice(&scrambled));
+        let parsed = parse_with_key(&rewritten, test_key())
+            .expect("a section written out of order still parses: entry order is not enforced on read");
+        let canonical = parse_with_key(&image, test_key()).expect("re-parse the canonical image");
+        assert_eq!(
+            parsed.meta, canonical.meta,
+            "the written order changed what the parser holds: out-of-order entries must parse \
+             into the same map and be reordered only on rewrite"
+        );
+
+        // Re-encode what the parser holds, under the same fixed salt and
+        // nonce: byte-identical to the canonical image. Unknown standard
+        // ids and unknown custom names ride through the rewrite verbatim.
+        let rerefs: Vec<RecordRef<'_>> = canonical
+            .slots
+            .iter()
+            .map(|(tag, slot)| RecordRef {
+                tag: *tag,
+                account: &slot.account,
+                wots_index: slot.account.wots_index(),
+                pending: slot.pending,
+                settled: slot.settled,
+            })
+            .collect();
+        let resealed = encode(
+            &rerefs,
+            &canonical.meta,
+            canonical.generation,
+            None,
+            Kdf::RECOMMENDED,
+            &TEST_SALT,
+            test_key(),
+            &KAT_NONCE,
+        )
+        .expect("re-encode the parsed state");
+        assert_eq!(
+            resealed.as_slice(),
+            image.as_slice(),
+            "a parse followed by a re-seal under the same salt and nonce is not byte-identical: \
+             unknown keys were not preserved verbatim through the rewrite"
+        );
+        println!(
+            "  custom entries: {section} section bytes with one unassigned id and three custom \
+             names; written out of order they parse to the same map and re-encode byte-identically"
+        );
+    }
+
+    /// The meta section's 64 KiB cap refuses on encode and on parse, and a
+    /// section exactly at the cap is legal on both sides.
+    ///
+    /// Not under Miri: the WOTS+ key generations are too slow under the
+    /// interpreter.
+    #[cfg(not(miri))]
+    #[test]
+    fn the_meta_section_cap_refuses_on_encode_and_on_parse() {
+        let accts = two_accounts();
+
+        // Exactly at the cap: one standard entry whose value fills the
+        // section to MAX_META_SECTION_LEN bytes. Legal: the encoder writes
+        // it and the parser reads it back.
+        let fill = MAX_META_SECTION_LEN - 2 - (ADDR_TAG_LEN + 2) - 2 - 2;
+        let mut at_cap: Meta = Meta::new();
+        at_cap.insert(IMPORTED_TAG, [(MetaKey::Standard(1), vec![7u8; fill])].into());
+        assert_eq!(
+            meta_len(&at_cap),
+            MAX_META_SECTION_LEN,
+            "the test's section arithmetic does not agree with meta_len"
+        );
+        let image = seal_at_with(&refs(&accts), &at_cap, 7);
+        assert_eq!(
+            image.len(),
+            HEADER_LEN + BODY_HEADER_LEN + 2 * RECORD_LEN + TRAILER_LEN + MAX_META_SECTION_LEN,
+            "a section exactly at the cap did not encode at exactly the cap's image length"
+        );
+        let parsed = parse_with_key(&image, test_key()).expect("a section exactly at the cap parses");
+        assert_eq!(
+            parsed
+                .meta
+                .get(&IMPORTED_TAG)
+                .expect("the filled account's entries")
+                .get(&MetaKey::Standard(1))
+                .map(Vec::len),
+            Some(fill),
+            "the value at the cap did not read back whole"
+        );
+
+        // One value byte more: the section is over the cap, and encode
+        // refuses it as Range before any sealing.
+        let mut over: Meta = Meta::new();
+        over.insert(IMPORTED_TAG, [(MetaKey::Standard(1), vec![7u8; fill + 1])].into());
+        assert_eq!(meta_len(&over), MAX_META_SECTION_LEN + 1, "the over-cap map is not one byte over");
+        let encoded = encode(
+            &refs(&accts),
+            &over,
+            7,
+            None,
+            Kdf::RECOMMENDED,
+            &TEST_SALT,
+            test_key(),
+            &KAT_NONCE,
+        );
+        assert!(
+            matches!(
+                encoded,
+                Err(Error::Range { what: "meta section length", max, .. })
+                    if max == MAX_META_SECTION_LEN as u64
+            ),
+            "an over-cap meta section was refused as {encoded:?}, not as Range naming the cap"
+        );
+
+        // And parse refuses it too: one byte appended past the section, as a
+        // key holder's rewrite would leave behind, is Range before anything
+        // in the section is read.
+        let bloated = reseal(&image, |p| p.push(0));
+        let parsed = parse_with_key(&bloated, test_key());
+        assert!(
+            matches!(parsed, Err(Error::Range { what: "meta section length", .. })),
+            "a meta section over the cap was refused as {parsed:?}, not as Range"
+        );
+        println!(
+            "  meta cap: {} bytes at the cap parse and encode; one byte more is Range on both \
+             sides",
+            MAX_META_SECTION_LEN
+        );
+    }
+
     /// A captured version-5 store with no meta section and its named
     /// sibling, written by this crate's own API through the harness's fixed
     /// entropy (`testdata/README.md` has both capture recipes).
@@ -2801,8 +3192,13 @@ mod tests {
     ///   with the display name "cafe over e" (`café`, 5 UTF-8 bytes);
     ///   generation 3, and the meta section is exactly 33 bytes: the count,
     ///   one account frame, and the name entry.
+    /// * `keystore_v5_custom_keys_snapshot.bin`: the same store with three
+    ///   custom keys added through `set_meta`, three commits later;
+    ///   generation 6, and the meta section is exactly 84 bytes: the count,
+    ///   one account frame, the name entry, and the three custom entries in
+    ///   canonical order.
     ///
-    /// Both are parsed with the captured key, the harness's password and
+    /// Each is parsed with the captured key, the harness's password and
     /// salt at `CHEAP_FOR_TESTS` -- the same derivation `captured_key` does
     /// for the version-3 reservation capture.
     #[test]
@@ -2844,15 +3240,69 @@ mod tests {
         assert_eq!(parsed.slots.len(), 1, "the meta section must not add a record");
         let named = parsed.meta.get(&IMPORTED_TAG).expect("the named capture's meta frame");
         assert_eq!(
-            named.get(&META_KEY_DISPLAY_NAME).map(Vec::as_slice),
+            named.get(&MetaKey::Standard(META_KEY_DISPLAY_NAME)).map(Vec::as_slice),
             Some("café".as_bytes()),
             "the captured name did not read back as the UTF-8 bytes that were written"
         );
+
+        assert_eq!(u16::from_le_bytes([V5_CUSTOM_KEYS_SNAPSHOT[8], V5_CUSTOM_KEYS_SNAPSHOT[9]]), VERSION, "the custom-keys capture is not version 5");
+        // 51 header + (45 + 195) body + 16 tag + the 84-byte meta section.
+        assert_eq!(V5_CUSTOM_KEYS_SNAPSHOT.len(), 307 + 84, "the custom-keys capture is not the bare store plus its 84-byte meta section");
+        let plain = decrypted_body(V5_CUSTOM_KEYS_SNAPSHOT, captured_key());
+        let meta_at = BODY_HEADER_LEN + RECORD_LEN;
+        assert_eq!(plain.len(), meta_at + 84, "the custom-keys body is not the record plus 84 meta bytes");
+        // The four entries in canonical order, the customs byte-ascending
+        // ("A-priority" < "app-data" < "z-label"), each custom entry with
+        // its name inline between the key word and the value length.
+        let expected = {
+            let mut s = Vec::new();
+            s.extend_from_slice(&1u16.to_le_bytes());
+            s.extend_from_slice(&IMPORTED_TAG);
+            s.extend_from_slice(&4u16.to_le_bytes());
+            let entry = |key: u16, name: &[u8], value: &[u8], s: &mut Vec<u8>| {
+                s.extend_from_slice(&key.to_le_bytes());
+                s.extend_from_slice(name);
+                s.extend_from_slice(&(value.len() as u16).to_le_bytes());
+                s.extend_from_slice(value);
+            };
+            entry(META_KEY_DISPLAY_NAME, &[], b"custody", &mut s);
+            entry(META_KEY_CUSTOM_BASE + 10, b"A-priority", b"high", &mut s);
+            entry(META_KEY_CUSTOM_BASE + 8, b"app-data", &[1, 2, 3, 0xFF], &mut s);
+            entry(META_KEY_CUSTOM_BASE + 7, b"z-label", b"last", &mut s);
+            s
+        };
+        assert_eq!(
+            &plain[meta_at..],
+            expected.as_slice(),
+            "the custom-keys section is not the four entries in canonical order with the custom \
+             frame's inline names"
+        );
+        let parsed = parse_with_key(V5_CUSTOM_KEYS_SNAPSHOT, captured_key()).expect("the custom-keys capture parses");
+        assert_eq!(parsed.generation, 6, "create, adopt, add, the name, three customs: the sixth commit after the empty image");
+        assert_eq!(parsed.slots.len(), 1, "the meta section must not add a record");
+        let entries = parsed.meta.get(&IMPORTED_TAG).expect("the custom-keys capture's meta frame");
+        assert_eq!(
+            entries.keys().collect::<Vec<_>>(),
+            vec![
+                &MetaKey::Standard(META_KEY_DISPLAY_NAME),
+                &MetaKey::Custom("A-priority".to_owned()),
+                &MetaKey::Custom("app-data".to_owned()),
+                &MetaKey::Custom("z-label".to_owned()),
+            ],
+            "the capture's entries do not iterate in canonical order"
+        );
+        assert_eq!(
+            entries.get(&MetaKey::Custom("app-data".to_owned())).map(Vec::as_slice),
+            Some(&[1u8, 2, 3, 0xFF][..]),
+            "the captured custom value did not read back as the opaque bytes that were written"
+        );
         println!(
-            "  v5 captures: {} bytes with no meta section and {} with one name, each parsed under the \
-             captured key with the table row's generation, record and entries",
+            "  v5 captures: {} bytes with no meta section, {} with one name, {} with one name and \
+             three custom keys, each parsed under the captured key with the table row's \
+             generation, record and entries",
             V5_SNAPSHOT.len(),
-            V5_NAMED_SNAPSHOT.len()
+            V5_NAMED_SNAPSHOT.len(),
+            V5_CUSTOM_KEYS_SNAPSHOT.len()
         );
     }
 }

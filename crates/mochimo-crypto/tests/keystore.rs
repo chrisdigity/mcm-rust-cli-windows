@@ -26,7 +26,8 @@ use keystore_harness::{
 use mochimo_crypto::account::{Account, AccountKind, AccountRecord, WotsIndex};
 use mochimo_crypto::consts::SEED_LEN;
 use mochimo_crypto::keystore::{
-    Call, Disk, Init, Instrumented, Kdf, KeyAccess, Keystore, Pending, Unlock, NONCE_SEED_LEN, SALT_LEN,
+    Call, Disk, Init, Instrumented, Kdf, KeyAccess, Keystore, MetaKey, Pending, Unlock,
+    NONCE_SEED_LEN, SALT_LEN,
 };
 use mochimo_crypto::{Error, Secret};
 
@@ -2066,16 +2067,17 @@ fn the_version_refusal_names_the_refused_stores_first_account_and_how_to_compare
 // ---------------------------------------------------------------------------
 
 /// `open`'s size check and the parser's length check name the same range
-/// for `keystore image length`: 112 (the empty store) to 12,779,632 (the
-/// cap). A snapshot one byte over the cap is refused by the size check
-/// before the file is read.
+/// for `keystore image length`: 112 (the empty store) to 12,845,168 (the
+/// cap: the records at the account cap plus the meta section's 64 KiB cap).
+/// A snapshot one byte over the cap is refused by the size check before the
+/// file is read.
 #[test]
 fn the_image_length_range_names_one_minimum_at_both_gates() {
     let dir = ScratchDir::new("length-range");
     let ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
     drop(ks);
     let mut image = read_snapshot(&dir);
-    image.resize(12_779_632 + 1, 0);
+    image.resize(12_845_168 + 1, 0);
     dir.write_snapshot(&image);
     let err = keystore_harness::open(dir.path()).err();
     assert_eq!(
@@ -2083,12 +2085,12 @@ fn the_image_length_range_names_one_minimum_at_both_gates() {
         Some(Error::Range {
             what: "keystore image length",
             min: 112,
-            max: 12_779_632,
-            got: 12_779_633,
+            max: 12_845_168,
+            got: 12_845_169,
         }),
         "the stat gate did not name the parser's range for an oversized snapshot: {err:?}"
     );
-    println!("  image length: the stat gate names 112..=12779632, the parser's own range, for a 12779633-byte snapshot");
+    println!("  image length: the stat gate names 112..=12845168, the parser's own range, for a 12845169-byte snapshot");
 }
 
 /// `Kdf::checked` names the parameter it refused, with that parameter's
@@ -2635,6 +2637,217 @@ fn an_account_can_be_named_renamed_and_unnamed_and_the_name_survives_a_reopen() 
     );
 }
 
+/// A library consumer stores its own data under string-named keys with no
+/// registration: set, overwrite (last-wins), read, unset, and everything
+/// survives a reopen. The custom name's rule is enforced on the way in
+/// (printable ASCII `0x21..=0x7E`, 1..=255 bytes; the length refusals are
+/// `Range`, the content refusals are `InvalidMetaKeyName`), a standard key
+/// is refused by the generic writer and remover, and the generic reader
+/// answers for any key, standard ones included.
+#[test]
+fn a_library_consumer_sets_overwrites_reads_and_unsets_custom_keys() {
+    let dir = ScratchDir::new("custom-keys");
+    let mut ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+    let a = imported_account();
+    let b = derived_account();
+    let tag_a = a.tag();
+    let tag_b = b.tag();
+    ks.add(a).unwrap_or_else(|e| panic!("{e}"));
+    ks.add(b).unwrap_or_else(|e| panic!("{e}"));
+    let key = MetaKey::Custom("app-data".to_owned());
+
+    // Nothing is set to start.
+    assert_eq!(
+        ks.meta_value(&tag_a, &key).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "a fresh account answered with a custom value"
+    );
+
+    // Set, read back, overwrite (last-wins), read again.
+    let _durable = ks.set_meta(&tag_a, &key, b"first-write").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.meta_value(&tag_a, &key).unwrap_or_else(|e| panic!("{e}")),
+        Some(b"first-write".to_vec()),
+        "the value set was not the value read back"
+    );
+    let _durable = ks.set_meta(&tag_a, &key, b"second-write").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.meta_value(&tag_a, &key).unwrap_or_else(|e| panic!("{e}")),
+        Some(b"second-write".to_vec()),
+        "the overwrite did not replace the value; custom keys resolve last-wins"
+    );
+
+    // The same name under another account: keys are per account, values are
+    // opaque bytes (deliberately not UTF-8).
+    let opaque = [0xDEu8, 0xAD, 0xBE, 0xEF];
+    let _durable = ks.set_meta(&tag_b, &key, &opaque).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.meta_value(&tag_b, &key).unwrap_or_else(|e| panic!("{e}")),
+        Some(opaque.to_vec()),
+        "the same name under another account did not hold its own value"
+    );
+
+    // The generic reader reads standard keys too, as stored bytes with no
+    // registry validation. The typed accessor wrote this one.
+    let _durable = ks.set_display_name(&tag_a, b"receipts").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.meta_value(&tag_a, &MetaKey::Standard(1)).unwrap_or_else(|e| panic!("{e}")),
+        Some(b"receipts".to_vec()),
+        "the generic reader did not answer for a standard key"
+    );
+
+    // Refusals, each by name, and none of them changing what is stored.
+    let refusals: [(MetaKey, &str); 5] = [
+        (MetaKey::Custom(String::new()), "length"),
+        (MetaKey::Custom("k".repeat(256)), "length"),
+        (MetaKey::Custom("app data".to_owned()), "printable"),
+        (MetaKey::Custom("del\x7Fbyte".to_owned()), "printable"),
+        (MetaKey::Standard(1), "standard"),
+    ];
+    for (refused_key, what) in refusals {
+        let err = ks
+            .set_meta(&tag_a, &refused_key, b"x")
+            .err()
+            .unwrap_or_else(|| panic!("the {what} refusal was not reached"));
+        let ok = match &err {
+            Error::Range { .. } => what == "length",
+            Error::InvalidMetaKeyName { .. } => what == "printable",
+            Error::StandardMetaKey => what == "standard",
+            other => panic!("the {what} case was refused as {other:?}, not by the custom-key rules"),
+        };
+        assert!(ok, "the {what} case was refused by another rule: {err:?}");
+        assert_eq!(
+            ks.meta_value(&tag_a, &key).unwrap_or_else(|e| panic!("{e}")),
+            Some(b"second-write".to_vec()),
+            "a refused {what} write changed what is stored"
+        );
+    }
+    // The remover refuses a standard key the same way, and the name is
+    // untouched by the refusal.
+    assert!(
+        matches!(ks.remove_meta(&tag_a, &MetaKey::Standard(1)), Err(Error::StandardMetaKey)),
+        "a standard key was not refused by the generic remover"
+    );
+    assert_eq!(
+        ks.display_name(&tag_a).unwrap_or_else(|e| panic!("{e}")),
+        Some("receipts".to_owned()),
+        "a refused standard removal changed the name"
+    );
+
+    // Unset: the set key goes, a never-set key commits the removal anyway,
+    // and another account's value is untouched.
+    let _durable = ks.remove_meta(&tag_a, &key).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.meta_value(&tag_a, &key).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "the unset did not remove the value"
+    );
+    let _durable = ks
+        .remove_meta(&tag_a, &MetaKey::Custom("never-set".to_owned()))
+        .unwrap_or_else(|e| panic!("removing a key that was never set was refused: {e}"));
+    assert_eq!(
+        ks.meta_value(&tag_b, &key).unwrap_or_else(|e| panic!("{e}")),
+        Some(opaque.to_vec()),
+        "the unset touched another account's value"
+    );
+
+    // An unknown tag is refused on every path.
+    let unknown = [0x99u8; 20];
+    assert!(matches!(ks.meta_value(&unknown, &key), Err(Error::NoSuchAccount)));
+    assert!(matches!(ks.set_meta(&unknown, &key, b"x"), Err(Error::NoSuchAccount)));
+    assert!(matches!(ks.remove_meta(&unknown, &key), Err(Error::NoSuchAccount)));
+
+    // Everything survives a reopen: the surviving value and the removal.
+    drop(ks);
+    let ks = reopen("custom keys", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.meta_value(&tag_b, &key).unwrap_or_else(|e| panic!("{e}")),
+        Some(opaque.to_vec()),
+        "the custom value did not survive the reopen"
+    );
+    assert_eq!(
+        ks.meta_value(&tag_a, &key).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "the removed value came back from disk"
+    );
+}
+
+/// The meta section's 64 KiB cap counts the whole section, a custom name
+/// included: a write that would push it over is refused as `Range`, and the
+/// refusal leaves the store open and working.
+#[test]
+fn a_meta_write_past_the_section_cap_is_refused_and_the_store_stays_usable() {
+    let dir = ScratchDir::new("meta-cap");
+    let mut ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+    let tag = imported_account().tag();
+    ks.add(imported_account()).unwrap_or_else(|e| panic!("{e}"));
+
+    // 2 (count) + 22 (frame) + 4 (key + value length) + 30 (name) + 65490
+    // (value) = 65548 over the cap; without the name the same value is
+    // 65518, under. The name is part of the sum.
+    let name = MetaKey::Custom("pending-rewrite-and-long-name!".to_owned());
+    if let MetaKey::Custom(name_bytes) = &name {
+        assert_eq!(name_bytes.len(), 30, "premise: the name is 30 bytes");
+    }
+    let value = vec![7u8; 65490];
+    let err = ks
+        .set_meta(&tag, &name, &value)
+        .err()
+        .unwrap_or_else(|| panic!("a meta write 12 bytes over the section cap was accepted"));
+    assert!(
+        matches!(err, Error::Range { what: "meta section length", max, .. } if max == 65_536),
+        "an over-cap meta write was refused as {err:?}, not as Range naming the 64 KiB cap"
+    );
+
+    // The store still works: a small write commits and reads back.
+    let small = MetaKey::Custom("small".to_owned());
+    let _durable = ks.set_meta(&tag, &small, b"ok").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.meta_value(&tag, &small).unwrap_or_else(|e| panic!("{e}")),
+        Some(b"ok".to_vec()),
+        "the refused write left the store unusable"
+    );
+}
+
+/// The captured custom-keys store opens under the harness's password and
+/// its entries read back: the display name through the typed accessor, the
+/// three custom keys through the generic reader as the bytes that were
+/// written (`testdata/README.md` has the capture recipe).
+#[test]
+fn a_store_with_custom_keys_opens_and_reads_back_from_the_capture() {
+    const V5_CUSTOM_KEYS: &[u8] = include_bytes!("../testdata/keystore_v5_custom_keys_snapshot.bin");
+    let dir = ScratchDir::new("custom-keys-capture");
+    drop(Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}")));
+    write_snapshot(&dir, V5_CUSTOM_KEYS);
+    let ks = Keystore::open(dir.path(), &keystore_harness::unlock()).unwrap_or_else(|e| {
+        panic!("the custom-keys capture no longer opens under the harness's password: {e}")
+    });
+    assert_eq!(ks.generation().unwrap_or_else(|e| panic!("{e}")), 6, "the capture's generation is not its table row's");
+    assert_eq!(
+        ks.display_name(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")),
+        Some("custody".to_owned()),
+        "the captured display name did not read back"
+    );
+    assert_eq!(
+        ks.meta_value(&IMPORTED_TAG, &MetaKey::Custom("A-priority".to_owned()))
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(b"high".to_vec()),
+        "the captured A-priority value did not read back"
+    );
+    assert_eq!(
+        ks.meta_value(&IMPORTED_TAG, &MetaKey::Custom("app-data".to_owned()))
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(vec![1u8, 2, 3, 0xFF]),
+        "the captured app-data value did not read back as the opaque bytes that were written"
+    );
+    assert_eq!(
+        ks.meta_value(&IMPORTED_TAG, &MetaKey::Custom("z-label".to_owned()))
+            .unwrap_or_else(|e| panic!("{e}")),
+        Some(b"last".to_vec()),
+        "the captured z-label value did not read back"
+    );
+}
+
 /// A version-4 store opens unchanged, and its first write re-seals it as
 /// version 5 with its records upgraded byte-identically: the re-sealed image
 /// is the pin's header and record under the new version word, followed by
@@ -2706,3 +2919,4 @@ fn a_version_4_store_opens_unchanged_and_its_first_write_re_seals_it_as_version_
         "the name written across the crossing did not survive it"
     );
 }
+

@@ -122,6 +122,18 @@ pub enum Error {
     InvalidDisplayName {
         why: &'static str,
     },
+    /// A custom meta key's name the frame refuses: a byte outside printable
+    /// ASCII `0x21..=0x7E`, or a length outside 1..=255 (the length refusals
+    /// are `Range`, which declares the frame's bound; this variant carries
+    /// the content refusal).
+    InvalidMetaKeyName {
+        why: &'static str,
+    },
+    /// A standard meta key handed to the generic writer or remover. Standard
+    /// keys are touchable only through their typed accessors, so their
+    /// validation cannot be bypassed; a standard key written as raw bytes
+    /// would seal unvalidated data under a registry id.
+    StandardMetaKey,
     /// The keystore directory is group- or other-writable.
     UnsafePermissions {
         mode: u32,
@@ -626,6 +638,16 @@ impl fmt::Display for Error {
                  bytes, with no NUL and no control byte, compared exactly as written (no \
                  trimming); it is stored encrypted with the records and an account with no name \
                  is identified by its tag alone"
+            ),
+            Error::InvalidMetaKeyName { why } => write!(
+                f,
+                "the custom key name is refused: {why}. A custom key's name is printable ASCII \
+                 (0x21..=0x7E) of 1 to 255 bytes, case-sensitive, with no space; the value under \
+                 it is yours to define"
+            ),
+            Error::StandardMetaKey => f.write_str(
+                "a standard meta key is written only through its typed accessor (display name: \
+                 set_display_name), so its validation cannot be bypassed. Nothing was written",
             ),
             Error::UnsafePermissions { mode } => write!(
                 f,
