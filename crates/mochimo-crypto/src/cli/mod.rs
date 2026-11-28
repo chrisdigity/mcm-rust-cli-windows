@@ -10,10 +10,12 @@
 //! # Wallet gate
 //!
 //! No command holds a `Wallet` and a mutable `Keystore` at once. The commands
-//! that hold a mutable store ([`create`], [`restore`] and [`reconcile`]) never
-//! name a signer or a `Wallet`; every other command takes a `Wallet`, whose
-//! store is reachable only by shared reference. `status` and `reconcile` run
-//! before a `Wallet` exists because `Wallet::open` refuses a store with a
+//! that hold a mutable store ([`create`], [`add`], [`names`], [`restore`] and
+//! [`reconcile`]) never name a signer or a `Wallet`; every other command
+//! takes a `Wallet`, whose store is reachable only by shared reference (the
+//! wallet's own `store_mut` is for library consumers, and the containment
+//! scan forbids the CLI from taking it). `status` and `reconcile` run before
+//! a `Wallet` exists because `Wallet::open` refuses a store with a
 //! divergence.
 //!
 //! Commands return a rendered [`Report`] rather than a signature-bearing
@@ -32,6 +34,7 @@ pub mod add;
 pub mod args;
 pub mod create;
 pub mod discover;
+pub mod names;
 pub mod outcome;
 pub mod reconcile;
 pub mod render;
@@ -193,8 +196,11 @@ pub fn decide<M: Medium, T: Transport>(
         Command::Restore { account, scan_to } => {
             return before_the_gate(cmd_restore(store, &client, master, *account, *scan_to))
         }
-        Command::Add { account } => {
-            return before_the_gate(cmd_add(store, master, *account))
+        Command::Add { account, name } => {
+            return before_the_gate(cmd_add(store, master, *account, name.as_deref()))
+        }
+        Command::Rename { tag, name } => {
+            return before_the_gate(cmd_rename(store, tag, name.as_deref()))
         }
         Command::Address { tag, account } => {
             return before_the_gate(cmd_address(&store, tag.as_ref(), *account, master))
@@ -271,6 +277,7 @@ pub fn decide<M: Medium, T: Transport>(
         | Command::Address { .. }
         | Command::Discover { .. }
         | Command::Create { .. }
+        | Command::Rename { .. }
         | Command::Status { .. }
         | Command::Reconcile { .. }
         | Command::Rollback { .. }
@@ -668,6 +675,27 @@ fn reservation_lines(spent_index: WotsIndex, reservation: &Reservation, indent: 
 }
 
 fn cmd_balance<M: Medium, T: Transport>(w: &Wallet<M, T>) -> Outcome {
+    // The display names, read once for the whole page: the reconciled rows
+    // and the awaiting rows both show theirs.
+    let mut by_tag = std::collections::BTreeMap::new();
+    for (tag, _) in w.accounts() {
+        match w.store().display_name(tag) {
+            Ok(Some(name)) => {
+                by_tag.insert(*tag, name);
+            }
+            Ok(None) => {}
+            Err(e) => return Outcome::Failed(e),
+        }
+    }
+    for a in w.awaiting_balance() {
+        match w.store().display_name(&a.tag) {
+            Ok(Some(name)) => {
+                by_tag.insert(a.tag, name);
+            }
+            Ok(None) => {}
+            Err(e) => return Outcome::Failed(e),
+        }
+    }
     Outcome::Balance {
         accounts: w
             .accounts()
@@ -678,16 +706,23 @@ fn cmd_balance<M: Medium, T: Transport>(w: &Wallet<M, T>) -> Outcome {
             })
             .collect(),
         awaiting: w.awaiting_balance().to_vec(),
+        names: names::Names::from_map(by_tag),
     }
 }
 
-/// `add [--account N]`: derive account N from the store's master and store
-/// it, before it is funded. Needs no node.
+/// `add [--account N] [--name <name>]`: derive account N from the store's
+/// master and store it, before it is funded. Needs no node.
 ///
 /// The index defaults to the highest stored derived account index plus one.
-/// The write path, duplicate pre-check included, is `add::add_derived`'s;
-/// this command only picks the index and shapes the outcome.
-fn cmd_add<M: Medium>(mut store: Keystore<M>, master: Option<&Secret<SEED_LEN>>, account: Option<u32>) -> Outcome {
+/// The write path, duplicate pre-check and name included, is
+/// `add::add_derived`'s; this command only picks the index and shapes the
+/// outcome.
+fn cmd_add<M: Medium>(
+    mut store: Keystore<M>,
+    master: Option<&Secret<SEED_LEN>>,
+    account: Option<u32>,
+    name: Option<&str>,
+) -> Outcome {
     let Some(m) = master else {
         return Outcome::NoMasterSeed;
     };
@@ -698,7 +733,7 @@ fn cmd_add<M: Medium>(mut store: Keystore<M>, master: Option<&Secret<SEED_LEN>>,
             Err(e) => return Outcome::Failed(e),
         },
     };
-    match add::add_derived(&mut store, index, m) {
+    match add::add_derived(&mut store, index, m, name) {
         Ok(add::Stored::Added(added)) => Outcome::Added(added),
         Ok(add::Stored::AlreadyStored {
             account,
@@ -709,6 +744,19 @@ fn cmd_add<M: Medium>(mut store: Keystore<M>, master: Option<&Secret<SEED_LEN>>,
             tag,
             index,
         },
+        Err(e) => Outcome::Failed(e),
+    }
+}
+
+/// `rename <tag> <name>` or `rename --clear <tag>`: set or remove an
+/// account's display name. Needs no node; the write is `names::rename`'s.
+fn cmd_rename<M: Medium>(mut store: Keystore<M>, tag: &Tag, name: Option<&str>) -> Outcome {
+    match names::rename(&mut store, tag, name) {
+        Ok(renamed) => Outcome::Renamed {
+            renamed,
+            upgraded: store.upgraded_from(),
+        },
+        Err(Error::NoSuchAccount) => Outcome::NoAccountToRename { tag: *tag },
         Err(e) => Outcome::Failed(e),
     }
 }

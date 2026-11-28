@@ -326,7 +326,7 @@ mod tests {
         records.sort_by_key(|record| record.tag);
         let key = crypt::derive_key(PASSWORD, salt, crypt::Kdf::CHEAP_FOR_TESTS).unwrap_or_else(|e| panic!("{e}"));
         let nonce = crypt::nonce_for(&NONCE_SEED, generation);
-        format::encode(&records, generation, Some(&master), crypt::Kdf::CHEAP_FOR_TESTS, salt, &key, &nonce)
+        format::encode(&records, &format::Meta::new(), generation, Some(&master), crypt::Kdf::CHEAP_FOR_TESTS, salt, &key, &nonce)
             .unwrap_or_else(|e| panic!("{e}"))
     }
 

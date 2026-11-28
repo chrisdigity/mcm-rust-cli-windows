@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Adequate Systems HK Limited
 // Licensed under the Mochimo Cryptocurrency Engine License Agreement 1.0; see LICENSE.md.
 
-//! `add [--account <N>]`: store a derived account before it is funded.
+//! `add [--account <N>] [--name <name>]`: store a derived account before it
+//! is funded.
 //!
 //! # Outside `Wallet::open`
 //!
@@ -70,24 +71,36 @@ pub enum Stored {
 }
 
 /// The whole of `add`'s write path: the cheap tag pre-check that names an
-/// already-stored account for the page, then the derive and the write.
+/// already-stored account for the page, then the derive and the write, then
+/// the name.
 ///
 /// The pre-check derives only the tag ([`crate::derive::derive_account_tag`],
 /// a hash over the first key), so a refused `add` never pays for the full
 /// account derivation. [`Keystore::add`] remains the backstop: it is
 /// insert-only, and the pre-check only makes the refusal name the record.
+/// The name, when given, is an ordinary commit after the account's: a crash
+/// between them leaves the account stored and unnamed, which the operator
+/// repairs with `rename`.
 ///
 /// # Errors
 ///
 /// [`Error::Exists`] for an account the store already holds, should the
 /// pre-check and the write race the store's contents between them; the
+/// display-name refusals for a name the registry's rules refuse; the
 /// store's other refusals for a store that cannot be written or a record
 /// whose identity the master does not reproduce.
 pub fn add_derived<M: Medium>(
     store: &mut Keystore<M>,
     account_index: u32,
     master: &Secret<SEED_LEN>,
+    name: Option<&str>,
 ) -> Result<Stored> {
+    // The name is checked before anything is written, so a refused `add
+    // --name` stores nothing: an account half-labeled by a refusal would be
+    // a store that changed under a command that reported failure.
+    if let Some(name) = name {
+        crate::keystore::validate_display_name(name.as_bytes())?;
+    }
     let tag = crate::derive::derive_account_tag(master, account_index);
     match store.view(&tag) {
         Ok(Some(view)) => Ok(Stored::AlreadyStored {
@@ -95,7 +108,13 @@ pub fn add_derived<M: Medium>(
             tag,
             index: view.wots_index,
         }),
-        Ok(None) => Ok(Stored::Added(add_account(store, account_index, master)?)),
+        Ok(None) => {
+            let added = add_account(store, account_index, master)?;
+            if let Some(name) = name {
+                let _durable = store.set_display_name(&added.tag, name.as_bytes())?;
+            }
+            Ok(Stored::Added(added))
+        }
         Err(e) => Err(e),
     }
 }

@@ -35,6 +35,8 @@ pub enum Command {
         /// Read an existing recovery phrase instead of generating one, so a
         /// wallet can be restored on a new machine.
         from_phrase: bool,
+        /// The display name account 0 is stored with (`--name`).
+        name: Option<String>,
     },
     /// Derive account N from the store's master and store it before it is
     /// funded. Needs no node and no reconciliation: the account is stored as
@@ -44,6 +46,17 @@ pub enum Command {
     Add {
         /// The account index to derive; `None` for the default.
         account: Option<u32>,
+        /// The display name the account is stored with (`--name`).
+        name: Option<String>,
+    },
+    /// Give the account under `tag` the display name `name`, or with
+    /// `--clear` remove it. Needs no node and no reconciliation.
+    Rename {
+        tag: Tag,
+        /// The name to store; `None` is the `--clear` form, which removes
+        /// the name. An empty name is a refusal, never a removal: removal is
+        /// spelled `--clear`.
+        name: Option<String>,
     },
     /// Every account, as reconciliation found it.
     Balance,
@@ -252,11 +265,11 @@ impl Command {
     /// missing `--node` exactly when this is true.
     ///
     /// The match has no wildcard arm, so a new verb must decide here. Only
-    /// `create`, `add` and `address` answer `false`: they open no wallet and
-    /// send no request.
+    /// `create`, `add`, `address` and `rename` answer `false`: they open no
+    /// wallet and send no request.
     pub fn needs_node(&self) -> bool {
         match self {
-            Command::Create { .. } | Command::Add { .. } | Command::Address { .. } => false,
+            Command::Create { .. } | Command::Add { .. } | Command::Address { .. } | Command::Rename { .. } => false,
             Command::Balance
             | Command::Send(_)
             | Command::Settle { .. }
@@ -364,15 +377,22 @@ pub const HELP: &str = "\
 tawara --dir <DIR> [--node <URL>] [--allow-plaintext-node] <command>
 tawara -h | --help | help
 
-  create [--from-phrase]                   make the store and account 0. Generates a
+  create [--from-phrase] [--name <name>]   make the store and account 0. Generates a
                                            24-word phrase and shows it ONCE, or reads
-                                           one you already have. Needs no chain
-  add [--account <N>]                      store account N before it is funded: fund,
+                                           one you already have. --name labels the
+                                           account. Needs no chain
+  add [--account <N>] [--name <name>]      store account N before it is funded: fund,
                                            label and share its address now, and it
                                            becomes an ordinary account the moment the
                                            chain first shows it. Without --account N,
                                            N is the highest stored index plus one.
-                                           Needs no chain and works offline
+                                           --name labels the account. Needs no chain
+                                           and works offline
+  rename <tag> <name> | rename --clear <tag>
+                                           give an account a display name, or remove
+                                           it. Any UTF-8 text of 1 to 128 bytes, no
+                                           NUL, no control byte. Names are stored
+                                           encrypted with the records. Needs no chain
   address [<tag> | --account <N>]          where to receive. With no argument, every
                                            account in the store -- no node, and no
                                            phrase. With a tag, that account's address
@@ -566,7 +586,7 @@ index walked costs one key derivation: name a number near where the account is. 
 `--scan-to`, `restore` and `status` walk 0..=9999, which is what the only other wallet
 for this chain walks; a search that finds nothing pays for all ten thousand, about
 sixteen seconds, and a search that finds the account stops there and pays nothing.
-create, add and address need no `--node`; every other command asks a node before it
+create, add, address and rename need no `--node`; every other command asks a node before it
 runs and requires one. An `http://` node off the loopback interface needs
 `--allow-plaintext-node`: the node's answers drive reconciliation and the amounts a
 spend is built from, and on a plaintext link anyone on the path can rewrite them.
@@ -1451,13 +1471,14 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgv, Usage> {
             Command::Balance
         }
         "create" => {
-            reject_unknown_flags(&rest, &[], &["--from-phrase"])?;
+            reject_unknown_flags(&rest, &["--name"], &["--from-phrase"])?;
             Command::Create {
                 from_phrase: bare_flag(&rest, "--from-phrase"),
+                name: text_flag(&rest, "--name")?.map(str::to_owned),
             }
         }
         "add" => {
-            reject_unknown_flags(&rest, &["--account"], &[])?;
+            reject_unknown_flags(&rest, &["--account", "--name"], &[])?;
             let account = match u64_flag(&rest, "--account")? {
                 None => None,
                 Some(n) => match u32::try_from(n) {
@@ -1465,7 +1486,31 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgv, Usage> {
                     Err(_) => return Err(Usage(format!("--account: {n} is out of range"))),
                 },
             };
-            Command::Add { account }
+            let name = text_flag(&rest, "--name")?.map(str::to_owned);
+            Command::Add { account, name }
+        }
+        "rename" => {
+            let tag = leading_tag(&rest, "rename")?;
+            let tail = rest.get(1..).unwrap_or(&[]);
+            if bare_flag(tail, "--clear") {
+                reject_unknown_flags(tail, &[], &["--clear"])?;
+                Command::Rename { tag, name: None }
+            } else {
+                // Exactly one positional name, no flags. A name beginning
+                // with `--` would read as a flag and is refused with the
+                // usage line; name it differently.
+                match tail {
+                    [name] if !name.starts_with("--") => {
+                        Command::Rename { tag, name: Some(name.clone()) }
+                    }
+                    [] => {
+                        return Err(Usage(
+                            "rename needs a quoted name, or --clear to remove the name".into(),
+                        ))
+                    }
+                    _ => return Err(Usage("rename takes one quoted name".into())),
+                }
+            }
         }
         "address" => {
             if bare_flag(&rest, "--account") {

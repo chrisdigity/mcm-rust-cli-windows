@@ -153,8 +153,8 @@ fn run_from_argv(argv: &[String]) -> Result<cli::Report, args::Usage> {
     };
 
     // `create` makes the store, so it is dispatched before the open below.
-    if let args::Command::Create { from_phrase } = inv.command {
-        return Ok(run_create(&inv.dir, from_phrase));
+    if let args::Command::Create { from_phrase, name } = inv.command {
+        return Ok(run_create(&inv.dir, from_phrase, name.as_deref()));
     }
     // `submit` opens no store: the artifact is its input. The parser requires
     // `--dir`, but the directory is not read, created or locked here.
@@ -437,10 +437,11 @@ fn os_create_entropy() -> Result<Zeroizing<create_cmd::CreateEntropy>, String> {
 /// `cli::create::orchestrate`, which makes every decision. The terminal
 /// acquisition is passed in rather than called, so `orchestrate` controls
 /// when it happens.
-fn run_create(dir: &str, from_phrase: bool) -> cli::Report {
+fn run_create(dir: &str, from_phrase: bool, name: Option<&str>) -> cli::Report {
     create_cmd::orchestrate(
         std::path::Path::new(dir),
         from_phrase,
+        name,
         os_create_entropy,
         acquire_terminal,
     )

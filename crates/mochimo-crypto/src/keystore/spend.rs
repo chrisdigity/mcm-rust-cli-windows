@@ -98,7 +98,7 @@ impl<M: Medium> Keystore<M> {
     /// at `spent_index` and `spent_index + 1`. The derived key is dropped
     /// before this returns.
     pub fn address_at(&self, tag: &Tag, position: WotsIndex, access: &KeyAccess<'_>) -> Result<Address> {
-        let (_, slots) = self.live()?;
+        let (_, slots, _) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
         Ok(self.key_at(slots, slot, position, access)?.address(tag))
     }
@@ -108,7 +108,7 @@ impl<M: Medium> Keystore<M> {
     /// kind/tag/stream mismatch `sign_spend` refuses, by the same names.
     /// Every derived key is dropped before this returns.
     pub fn spend_addresses(&self, tag: &Tag, access: &KeyAccess<'_>) -> Result<SpendAddresses> {
-        let (_, slots) = self.live()?;
+        let (_, slots, _) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
         if let Some(p) = slot.pending {
             return Err(Error::PendingUnresolved {

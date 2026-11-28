@@ -150,7 +150,7 @@ impl<M: Medium> Keystore<M> {
     /// [`Error::NothingPending`] if it has no open reservation, and the
     /// key-access errors of `sign_spend`.
     pub fn resign_reserved(&self, tag: &Tag, access: &KeyAccess<'_>) -> Result<SpendSignature> {
-        let (_, slots) = self.live()?;
+        let (_, slots, _) = self.live()?;
         let slot: &Slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
         let pending = slot.pending.ok_or(Error::NothingPending)?;
         let key = self.key_at(slots, slot, pending.spent_index, access)?;
@@ -194,7 +194,7 @@ impl<M: Medium> Keystore<M> {
 
     /// Runs the receipt checks and returns the key at the reserved position.
     fn resolve(&self, digest: &[u8; 32], receipt: &AdvanceReceipt, access: &KeyAccess<'_>) -> Result<(WotsIndex, WotsKey)> {
-        let (_, slots) = self.live()?;
+        let (_, slots, _) = self.live()?;
         // (a) the receipt names an account this store holds.
         let slot: &Slot = slots.get(&receipt.tag()).ok_or(Error::NoSuchAccount)?;
         // (b) it names the store's live index; an older receipt is stale.

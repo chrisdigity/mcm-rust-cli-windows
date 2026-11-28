@@ -195,12 +195,48 @@ pub use medium::{Call, Disk, Instrumented, Medium};
 pub use sign::{KeyAccess, SpendSignature};
 pub use spend::SpendAddresses;
 
-use format::{RecordRef, Slot};
+use format::{Meta, RecordRef, Slot};
 #[cfg(windows)]
 use medium::SLOT1_NAME;
 use medium::{SNAPSHOT_NAME, TEMP_NAME};
 
 pub(crate) const LOCK_NAME: &str = "keystore.lock";
+
+/// The display-name rules, applied: strict UTF-8, no NUL, no C0/C1 control
+/// byte, no trimming, 1..=128 bytes, empty refused. The rules are the key
+/// registry's (see "The meta key registry" in `format`'s doc comment); the
+/// typed accessors run them on the way in and on the way out, and the
+/// commands that take a name run them before they open a store.
+///
+/// Returns the validated text, which is what [`Keystore::set_display_name`]
+/// stores.
+///
+/// # Errors
+///
+/// `Error::Range` for a length outside 1..=128 (the cap is the registry's);
+/// `Error::InvalidDisplayName` for bytes that are not UTF-8 or hold a NUL or
+/// a control byte.
+pub fn validate_display_name(name: &[u8]) -> Result<String> {
+    let text =
+        core::str::from_utf8(name).map_err(|_| Error::InvalidDisplayName { why: "it is not valid UTF-8" })?;
+    if name.is_empty() || name.len() > format::DISPLAY_NAME_MAX_BYTES {
+        return Err(Error::Range {
+            what: "display name length",
+            min: 1,
+            max: format::DISPLAY_NAME_MAX_BYTES as u64,
+            got: name.len() as u64,
+        });
+    }
+    if text.contains('\0') {
+        return Err(Error::InvalidDisplayName { why: "it holds a NUL byte" });
+    }
+    if text.chars().any(char::is_control) {
+        return Err(Error::InvalidDisplayName {
+            why: "it holds a control byte",
+        });
+    }
+    Ok(text.to_owned())
+}
 
 /// Evidence that the commit's durable steps completed: on Unix all four,
 /// ending with the directory fsync; on Windows the slot writes, ending with
@@ -222,7 +258,7 @@ impl Durable {
 
 /// A non-secret view of one account for callers that must not hold the
 /// account itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountView {
     pub tag: Tag,
     pub kind: AccountKind,
@@ -238,12 +274,19 @@ pub struct AccountView {
     /// `Some` together with `pending`, because `format::encode` refuses that
     /// pair.
     pub settled: Option<Pending>,
+    /// The display name, when the account has one. Lives in the meta
+    /// section, not the record; see [`Keystore::set_display_name`].
+    pub name: Option<String>,
 }
 
 enum State {
     Live {
         generation: u64,
         slots: BTreeMap<Tag, Slot>,
+        /// The meta section's entries, orphaned tags included. Lives beside
+        /// the slots because it is keyed by tag but never overlaps a
+        /// record's bytes.
+        meta: Meta,
     },
     Poisoned(Error),
 }
@@ -530,6 +573,7 @@ impl<M: Medium> Keystore<M> {
             state: State::Live {
                 generation: 0,
                 slots: BTreeMap::new(),
+                meta: Meta::new(),
             },
             master: None,
             crypto: StoreCrypto {
@@ -543,7 +587,7 @@ impl<M: Medium> Keystore<M> {
             #[cfg(windows)]
             slots: Slots::fresh(),
         };
-        let image = ks.seal(&[], 0)?;
+        let image = ks.seal(&[], &Meta::new(), 0)?;
         // Flush `dir`'s entry in its parent before the first commit, whether
         // or not this call created `dir`. A failure refuses `create`. On
         // Windows the medium's `fsync_parent` flushes nothing, as Win32
@@ -631,6 +675,7 @@ impl<M: Medium> Keystore<M> {
             state: State::Live {
                 generation: parsed.generation,
                 slots: parsed.slots,
+                meta: parsed.meta,
             },
             master: parsed.master,
             crypto: StoreCrypto {
@@ -716,6 +761,7 @@ impl<M: Medium> Keystore<M> {
             state: State::Live {
                 generation: taken.parsed.generation,
                 slots: taken.parsed.slots,
+                meta: taken.parsed.meta,
             },
             master: taken.parsed.master,
             crypto: StoreCrypto {
@@ -750,10 +796,16 @@ impl<M: Medium> Keystore<M> {
     }
 
     /// Encode and seal one image, deriving the nonce from `generation`.
-    fn seal(&self, records: &[RecordRef<'_>], generation: u64) -> Result<Zeroizing<Vec<u8>>> {
+    fn seal(
+        &self,
+        records: &[RecordRef<'_>],
+        meta: &Meta,
+        generation: u64,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let nonce = crypt::nonce_for(&self.crypto.nonce_seed, generation);
         format::encode(
             records,
+            meta,
             generation,
             self.master.as_ref(),
             self.crypto.kdf,
@@ -763,18 +815,26 @@ impl<M: Medium> Keystore<M> {
         )
     }
 
-    fn live(&self) -> Result<(u64, &BTreeMap<Tag, Slot>)> {
+    fn live(&self) -> Result<(u64, &BTreeMap<Tag, Slot>, &Meta)> {
         match &self.state {
-            State::Live { generation, slots } => Ok((*generation, slots)),
+            State::Live {
+                generation,
+                slots,
+                meta,
+            } => Ok((*generation, slots, meta)),
             State::Poisoned(first) => Err(Error::Poisoned {
                 first: Box::new(first.clone()),
             }),
         }
     }
 
-    fn live_mut(&mut self) -> Result<(&mut u64, &mut BTreeMap<Tag, Slot>)> {
+    fn live_mut(&mut self) -> Result<(&mut u64, &mut BTreeMap<Tag, Slot>, &mut Meta)> {
         match &mut self.state {
-            State::Live { generation, slots } => Ok((generation, slots)),
+            State::Live {
+                generation,
+                slots,
+                meta,
+            } => Ok((generation, slots, meta)),
             State::Poisoned(first) => Err(Error::Poisoned {
                 first: Box::new(first.clone()),
             }),
@@ -784,19 +844,27 @@ impl<M: Medium> Keystore<M> {
     /// The store-level commit counter, committed with the index and the
     /// pending record (I3).
     pub fn generation(&self) -> Result<u64> {
-        self.live().map(|(g, _)| g)
+        self.live().map(|(g, _, _)| g)
     }
 
     /// A non-secret view of the account with `tag`, if the store holds it.
     pub fn view(&self, tag: &Tag) -> Result<Option<AccountView>> {
-        let (_, slots) = self.live()?;
-        Ok(slots.get(tag).map(|s| AccountView {
+        let (_, slots, meta) = self.live()?;
+        let Some(slot) = slots.get(tag) else {
+            return Ok(None);
+        };
+        let name = match meta.get(tag).and_then(|entries| entries.get(&format::META_KEY_DISPLAY_NAME)) {
+            None => None,
+            Some(bytes) => Some(validate_display_name(bytes)?),
+        };
+        Ok(Some(AccountView {
             tag: *tag,
-            kind: s.account.kind(),
-            wots_index: s.account.wots_index(),
-            account_index: s.account.account_index(),
-            pending: s.pending,
-            settled: s.settled,
+            kind: slot.account.kind(),
+            wots_index: slot.account.wots_index(),
+            account_index: slot.account.account_index(),
+            pending: slot.pending,
+            settled: slot.settled,
+            name,
         }))
     }
 
@@ -815,7 +883,7 @@ impl<M: Medium> Keystore<M> {
     /// report uses it to compare two stores on one seed without exposing key
     /// material.
     pub fn stream_id(&self, tag: &Tag) -> Result<crate::account::StreamId> {
-        let (_, slots) = self.live()?;
+        let (_, slots, _) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
         Ok(Self::stored_stream_id(&slot.account))
     }
@@ -836,7 +904,7 @@ impl<M: Medium> Keystore<M> {
     /// would leave every derived account pointing at a key stream the store
     /// can no longer produce (I5).
     pub fn adopt_master(&mut self, master: &Secret<SEED_LEN>) -> Result<Durable> {
-        let (generation, slots) = self.live()?;
+        let (generation, slots, meta) = self.live()?;
         if self.master.is_some() {
             return Err(Error::Exists {
                 what: "master seed",
@@ -852,6 +920,7 @@ impl<M: Medium> Keystore<M> {
         let nonce = crypt::nonce_for(&self.crypto.nonce_seed, next_gen);
         let image = format::encode(
             &records,
+            meta,
             next_gen,
             Some(master),
             self.crypto.kdf,
@@ -869,7 +938,7 @@ impl<M: Medium> Keystore<M> {
 
     /// Every tag, ascending.
     pub fn tags(&self) -> Result<Vec<Tag>> {
-        let (_, slots) = self.live()?;
+        let (_, slots, _) = self.live()?;
         Ok(slots.keys().copied().collect())
     }
 
@@ -1020,7 +1089,7 @@ impl<M: Medium> Keystore<M> {
     /// and `sign_spend` re-derives it then.
     pub fn add(&mut self, account: Account) -> Result<()> {
         let tag = account.tag();
-        let (generation, slots) = self.live()?;
+        let (generation, slots, meta) = self.live()?;
         if slots.contains_key(&tag) {
             return Err(Error::Exists { what: "account tag" });
         }
@@ -1046,9 +1115,9 @@ impl<M: Medium> Keystore<M> {
             max: u64::MAX - 1,
             got: generation,
         })?;
-        let image = self.seal(&Self::records_with(slots, None, Some((&account, tag))), next_gen)?;
+        let image = self.seal(&Self::records_with(slots, None, Some((&account, tag))), meta, next_gen)?;
         let _durable: Durable = self.commit(&image)?;
-        let (g, slots) = self.live_mut()?;
+        let (g, slots, _) = self.live_mut()?;
         *g = next_gen;
         slots.insert(
             tag,
@@ -1115,7 +1184,7 @@ impl<M: Medium> Keystore<M> {
     /// `Error::NoSuchAccount` for an unknown tag; `Error::PendingUnresolved`
     /// while a reservation is open.
     pub fn persist_advance(&mut self, tag: &Tag, digest: &[u8; 32], figures: Figures) -> Result<AdvanceReceipt> {
-        let (generation, slots) = self.live()?;
+        let (generation, slots, _) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
         if let Some(p) = slot.pending {
             return Err(Error::PendingUnresolved {
@@ -1141,7 +1210,7 @@ impl<M: Medium> Keystore<M> {
     /// `Error::Range` unless `target` is strictly ahead;
     /// `Error::PendingUnresolved` while a reservation is open.
     pub fn persist_advance_to(&mut self, tag: &Tag, target: WotsIndex) -> Result<AdvanceReceipt> {
-        let (generation, slots) = self.live()?;
+        let (generation, slots, _) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
         if let Some(p) = slot.pending {
             return Err(Error::PendingUnresolved {
@@ -1169,7 +1238,7 @@ impl<M: Medium> Keystore<M> {
     /// `Error::Range` unless `target` is strictly behind;
     /// `Error::PendingUnresolved` while a reservation is open.
     pub fn persist_rollback_to(&mut self, tag: &Tag, target: WotsIndex) -> Result<WotsIndex> {
-        let (generation, slots) = self.live()?;
+        let (generation, slots, _) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
         if let Some(p) = slot.pending {
             return Err(Error::PendingUnresolved {
@@ -1208,8 +1277,8 @@ impl<M: Medium> Keystore<M> {
             got: generation,
         })?;
         let image = {
-            let (_, slots) = self.live()?;
-            self.seal(&Self::records_with(slots, Some((tag, next, pending, settled)), None), next_gen)?
+            let (_, slots, meta) = self.live()?;
+            self.seal(&Self::records_with(slots, Some((tag, next, pending, settled)), None), meta, next_gen)?
         };
         let durable = self.commit(&image)?;
         // Apply in memory exactly what disk now holds. An error here would
@@ -1217,7 +1286,7 @@ impl<M: Medium> Keystore<M> {
         // does. Unreachable from current callers, which validate before
         // sealing; the unit test below drives it directly.
         let applied = (|| -> Result<AdvanceReceipt> {
-            let (g, slots) = self.live_mut()?;
+            let (g, slots, _) = self.live_mut()?;
             *g = next_gen;
             let slot = slots.get_mut(tag).ok_or(Error::NoSuchAccount)?;
             apply(&mut slot.account, next)?;
@@ -1253,7 +1322,7 @@ impl<M: Medium> Keystore<M> {
     ///
     /// `Error::NothingPending` when no reservation is open.
     pub fn persist_settled(&mut self, tag: &Tag) -> Result<()> {
-        let (generation, slots) = self.live()?;
+        let (generation, slots, meta) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
         let block = slot.pending.ok_or(Error::NothingPending)?;
         let index = slot.account.wots_index();
@@ -1263,12 +1332,12 @@ impl<M: Medium> Keystore<M> {
             max: u64::MAX - 1,
             got: generation,
         })?;
-        let image = self.seal(&Self::records_with(slots, Some((tag, index, None, Some(block))), None), next_gen)?;
+        let image = self.seal(&Self::records_with(slots, Some((tag, index, None, Some(block))), None), meta, next_gen)?;
         let _durable: Durable = self.commit(&image)?;
         // Apply in memory what disk now holds; an error here poisons, as in
         // `advance_committed`.
         let applied = (|| -> Result<()> {
-            let (g, slots) = self.live_mut()?;
+            let (g, slots, _) = self.live_mut()?;
             *g = next_gen;
             let slot = slots.get_mut(tag).ok_or(Error::NoSuchAccount)?;
             slot.pending = None;
@@ -1276,6 +1345,137 @@ impl<M: Medium> Keystore<M> {
             Ok(())
         })();
         self.poison_on(applied)
+    }
+
+    // ---- Per-account metadata (format version 5) ------------------------
+    //
+    // A metadata edit is an ordinary commit: the generation increments by
+    // one and the nonce derives from it, exactly as every other write. The
+    // meta section never overlaps a record's bytes, so an edit rewrites no
+    // record. The display name's rules are the key registry's (see "The
+    // meta key registry" in `format`'s doc comment): strict UTF-8, no NUL,
+    // no C0/C1 control byte, no trimming, 1..=128 bytes, empty refused.
+    // Removal is expressed as unset, never as an empty value. Duplicates
+    // are allowed; identity is the tag.
+    //
+    // Both accessors run the rules over what a store carries under key 1 as
+    // well as over a name the caller supplied, so they cannot be bypassed in
+    // either direction.
+
+    /// Set the display name of the account under `tag`, durably, replacing
+    /// any name it had. Two accounts may share a name.
+    ///
+    /// # Errors
+    ///
+    /// `Error::NoSuchAccount` for a tag the store does not hold; the
+    /// display-name refusals (the registry's rules, in
+    /// [`validate_display_name`]) for a name they refuse; the usual
+    /// commit refusals.
+    pub fn set_display_name(&mut self, tag: &Tag, name: &[u8]) -> Result<Durable> {
+        let name = validate_display_name(name)?;
+        self.set_meta_value(tag, format::META_KEY_DISPLAY_NAME, name.into_bytes())
+    }
+
+    /// Remove the display name of the account under `tag`, durably. The
+    /// account then returns to being identified by its tag alone. An account
+    /// with no name to remove commits the removal anyway: the edit is an
+    /// ordinary commit and the result is the same state.
+    ///
+    /// # Errors
+    ///
+    /// `Error::NoSuchAccount` for a tag the store does not hold; the usual
+    /// commit refusals.
+    pub fn clear_display_name(&mut self, tag: &Tag) -> Result<Durable> {
+        self.remove_meta_value(tag, format::META_KEY_DISPLAY_NAME)
+    }
+
+    /// The display name of the account under `tag`, if it has one. Reads
+    /// what is stored and runs the registry's rules over it, so a value a
+    /// foreign writer sealed under key 1 is refused here and not served.
+    ///
+    /// # Errors
+    ///
+    /// `Error::NoSuchAccount` for a tag the store does not hold; the
+    /// display-name refusals for a stored value the rules refuse; the
+    /// store's own read refusals.
+    pub fn display_name(&self, tag: &Tag) -> Result<Option<String>> {
+        let (_, slots, meta) = self.live()?;
+        if !slots.contains_key(tag) {
+            return Err(Error::NoSuchAccount);
+        }
+        match meta.get(tag).and_then(|entries| entries.get(&format::META_KEY_DISPLAY_NAME)) {
+            None => Ok(None),
+            Some(bytes) => Ok(Some(validate_display_name(bytes)?)),
+        }
+    }
+
+    /// One ordinary commit that sets one meta entry, then the same entry in
+    /// memory. A tag the store does not hold is refused: orphans are a
+    /// read-and-preserve phenomenon, never something this writer creates.
+    fn set_meta_value(&mut self, tag: &Tag, key: u16, value: Vec<u8>) -> Result<Durable> {
+        let (generation, slots, meta) = self.live()?;
+        if !slots.contains_key(tag) {
+            return Err(Error::NoSuchAccount);
+        }
+        let next_gen = generation.checked_add(1).ok_or(Error::Range {
+            what: "keystore generation",
+            min: 0,
+            max: u64::MAX - 1,
+            got: generation,
+        })?;
+        let image = {
+            let mut next = meta.clone();
+            next.entry(*tag).or_default().insert(key, value.clone());
+            self.seal(&Self::records_with(slots, None, None), &next, next_gen)?
+        };
+        let durable = self.commit(&image)?;
+        let applied = (|| -> Result<()> {
+            let (g, _, meta) = self.live_mut()?;
+            *g = next_gen;
+            meta.entry(*tag).or_default().insert(key, value);
+            Ok(())
+        })();
+        self.poison_on(applied)?;
+        Ok(durable)
+    }
+
+    /// One ordinary commit that removes one meta entry, pruning the account
+    /// when it holds nothing else, then the same removal in memory.
+    fn remove_meta_value(&mut self, tag: &Tag, key: u16) -> Result<Durable> {
+        let (generation, slots, meta) = self.live()?;
+        if !slots.contains_key(tag) {
+            return Err(Error::NoSuchAccount);
+        }
+        let next_gen = generation.checked_add(1).ok_or(Error::Range {
+            what: "keystore generation",
+            min: 0,
+            max: u64::MAX - 1,
+            got: generation,
+        })?;
+        let image = {
+            let mut next = meta.clone();
+            if let Some(entries) = next.get_mut(tag) {
+                entries.remove(&key);
+                if entries.is_empty() {
+                    next.remove(tag);
+                }
+            }
+            self.seal(&Self::records_with(slots, None, None), &next, next_gen)?
+        };
+        let durable = self.commit(&image)?;
+        let applied = (|| -> Result<()> {
+            let (g, _, meta) = self.live_mut()?;
+            *g = next_gen;
+            if let Some(entries) = meta.get_mut(tag) {
+                entries.remove(&key);
+                if entries.is_empty() {
+                    meta.remove(tag);
+                }
+            }
+            Ok(())
+        })();
+        self.poison_on(applied)?;
+        Ok(durable)
     }
 
     /// Consume the handle into its records: the only path by which key
@@ -1296,7 +1496,7 @@ impl<M: Medium> core::fmt::Debug for Keystore<M> {
         let mut d = f.debug_struct("Keystore");
         d.field("dir", &self.dir);
         match &self.state {
-            State::Live { generation, slots } => {
+            State::Live { generation, slots, .. } => {
                 d.field("generation", generation).field("accounts", &slots.len())
             }
             State::Poisoned(e) => d.field("poisoned", e),

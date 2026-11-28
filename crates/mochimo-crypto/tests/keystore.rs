@@ -158,7 +158,7 @@ fn adopt_master_refuses_to_replace_a_seed_and_leaves_the_store_untouched() {
 ///    sealed path including `nonce_for`.
 /// 3. The opened v3 store and the fresh v4 store agree on master, account,
 ///    index, reservation, retained block and generation.
-/// 4. The first write re-seals the v3 store as version 4, the handle reports
+/// 4. The first write re-seals the v3 store as version 5, the handle reports
 ///    the upgrade from 3, and a reopen reads it.
 ///
 /// This checks compatibility, not correctness (see
@@ -182,7 +182,7 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
     };
 
     // Both plaintext headers must carry the production KDF parameters.
-    for (what, image, version, record) in [("v3", V3_IMAGE, V3_VERSION, V3_RECORD), ("v4", V4_IMAGE, VERSION, RECORD)] {
+    for (what, image, version, record) in [("v3", V3_IMAGE, V3_VERSION, V3_RECORD), ("v4", V4_IMAGE, V4_VERSION, RECORD)] {
         assert_eq!(&image[..8], b"MCMKSTOR");
         assert_eq!(u16::from_le_bytes([image[8], image[9]]), version, "the {what} pin is not version {version}");
         let field = |at: usize| u32::from_le_bytes([image[at], image[at + 1], image[at + 2], image[at + 3]]);
@@ -237,7 +237,11 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
         "open re-sealed the version-3 snapshot; the read path must not write"
     );
 
-    // 2: this build writes the same bytes as the v4 file.
+    // 2: this build writes the version-4 file's body under its own version
+    //    word. The header changes by the version word alone, so the KDF
+    //    parameters, salt, nonce, ciphertext and records are byte-identical
+    //    and only the AEAD tag differs, because it covers the header. A
+    //    metadata-free store keeps version 4's exact length.
     let dir2 = ScratchDir::new("v4-pinned-recreate");
     {
         let mut ks = Keystore::create(
@@ -254,16 +258,27 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
         ks.add(Account::derive(&m, 0)).unwrap_or_else(|e| panic!("{e}"));
     }
     let fresh = dir2.snapshot_bytes_under(PASSWORD);
-    let first_difference = fresh.iter().zip(V4_IMAGE.iter()).position(|(a, b)| a != b);
-    assert!(
-        fresh.len() == V4_IMAGE.len() && first_difference.is_none(),
-        "this build does not reproduce, byte for byte, the version-4 store its own earlier build \
-         sealed under the same password, salt, nonce seed and master at Kdf::RECOMMENDED: {} \
-         bytes against {}, first difference at byte {:?}. The sealed path moved -- derive_key, \
-         nonce_for, encode or the AEAD. Do NOT re-capture the file to make this green",
+    assert_eq!(
         fresh.len(),
         V4_IMAGE.len(),
-        first_difference
+        "this build's store is not the version-4 pin's length: a metadata-free version-5 body \
+         must be a version-4 body, {} bytes against {}",
+        fresh.len(),
+        V4_IMAGE.len()
+    );
+    assert_eq!(
+        u16::from_le_bytes([fresh[8], fresh[9]]),
+        VERSION,
+        "this build no longer writes version {VERSION}"
+    );
+    assert_eq!(&fresh[..8], &V4_IMAGE[..8], "the magic moved");
+    assert_eq!(
+        &fresh[10..fresh.len() - TRAILER],
+        &V4_IMAGE[10..V4_IMAGE.len() - TRAILER],
+        "this build does not reproduce the version-4 store its own earlier build sealed under the \
+         same password, salt, nonce seed and master at Kdf::RECOMMENDED: the bytes outside the \
+         version word moved, so the sealed path changed -- derive_key, nonce_for, encode or the \
+         AEAD. Do NOT re-capture the file to make this green"
     );
 
     // 3: the opened v3 store and the fresh v4 store hold the same state.
@@ -283,7 +298,7 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
     assert_eq!(a.generation().unwrap_or_else(|e| panic!("{e}")), b.generation().unwrap_or_else(|e| panic!("{e}")));
     drop(b);
 
-    // 4: the first write re-seals as version 4.
+    // 4: the first write re-seals as the current version.
     let mut a = a;
     a.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("the first write over a version-3 store was refused: {e}"));
     assert_eq!(
@@ -293,15 +308,16 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
     );
     drop(a);
     let crossed = read_snapshot(&dir);
-    assert_eq!(u16::from_le_bytes([crossed[8], crossed[9]]), VERSION, "the first write did not re-seal the store as version 4");
-    assert_eq!(crossed.len(), HEADER + BODY_HEADER + 2 * RECORD + TRAILER, "the re-sealed store is not two version-4 records long");
+    assert_eq!(u16::from_le_bytes([crossed[8], crossed[9]]), VERSION, "the first write did not re-seal the store as version 5");
+    assert_eq!(crossed.len(), HEADER + BODY_HEADER + 2 * RECORD + TRAILER, "the re-sealed store is not two records long, and no meta section lengthens it");
     // Opened directly: `reopen` uses the harness password, not this one.
     let again = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("the re-sealed store does not reopen: {e}"));
     assert_eq!(again.tags().unwrap_or_else(|e| panic!("{e}")).len(), 2);
-    assert_eq!(again.upgraded_from(), None, "a store opened at version 4 reports a crossing");
+    assert_eq!(again.upgraded_from(), None, "a store opened at the current version reports a crossing");
     println!(
         "  pinned images: v3 ({} bytes) opens under its password with master and account 0 intact \
-         and is left on disk as written; v4 ({} bytes) is reproduced byte for byte; the two agree on \
+         and is left on disk as written; the version-4 pin ({} bytes) is reproduced by this \
+         build's version-{VERSION} writer outside the version word; the two agree on \
          state; the v3 store's first write re-seals it as version {VERSION}",
         V3_IMAGE.len(),
         V4_IMAGE.len()
@@ -316,9 +332,9 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
 /// `CHEAP_FOR_TESTS`, `adopt_master`, `add`, `persist_advance`): a
 /// reservation at 0, index 1, no figures. Checked: it opens; the reservation
 /// reads back with `figures: None`, not zero; the open writes nothing;
-/// `resign_reserved` produces the same signature a fresh version-4 store
+/// `resign_reserved` produces the same signature a fresh store
 /// does for the same reservation (WOTS+ is deterministic); and the first
-/// write, a settle, re-seals as version 4 with the block retained and its
+/// write, a settle, re-seals as version 5 with the block retained and its
 /// figures still absent, also after a reopen.
 #[test]
 fn a_version_3_reservation_is_read_with_its_figures_absent_and_still_resigns() {
@@ -359,7 +375,7 @@ fn a_version_3_reservation_is_read_with_its_figures_absent_and_still_resigns() {
     drop(ks);
     assert_eq!(read_snapshot(&dir), IMAGE, "open or resign_reserved rewrote the version-3 snapshot");
 
-    // Byte-identical to what a fresh version-4 store signs over the same reservation.
+    // Byte-identical to what a fresh store signs over the same reservation.
     let dir2 = ScratchDir::new("v3-reserved-fresh-v4");
     let mut fresh = keystore_harness::create(dir2.path()).unwrap_or_else(|e| panic!("{e}"));
     let _durable = fresh.adopt_master(&master).unwrap_or_else(|e| panic!("{e}"));
@@ -372,14 +388,14 @@ fn a_version_3_reservation_is_read_with_its_figures_absent_and_still_resigns() {
     assert_eq!(
         &migrated.signature[..],
         &native.signature[..],
-        "the migrated reservation and a fresh version-4 store signed DIFFERENT bytes over one key, one \
+        "the migrated reservation and a fresh store signed DIFFERENT bytes over one key, one \
          digest and one position; the read arm changed what resign_reserved signs"
     );
     assert_eq!(migrated.pub_seed, native.pub_seed);
     assert_eq!(&migrated.public_key[..], &native.public_key[..]);
     drop(fresh);
 
-    // The first write re-seals as version 4 with the block retained and its
+    // The first write re-seals as version 5 with the block retained and its
     // figures still absent -- on the live handle and after a reopen.
     let mut ks = reopen("v3 reserved settle", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
     ks.persist_settled(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}"));
@@ -389,13 +405,13 @@ fn a_version_3_reservation_is_read_with_its_figures_absent_and_still_resigns() {
     assert_eq!(live.settled, Some(migrated_block), "memory: the settled block was not retained with its figures absent");
     drop(ks);
     let after = read_snapshot(&dir);
-    assert_eq!(u16::from_le_bytes([after[8], after[9]]), VERSION, "the first write did not re-seal the store as version 4");
-    assert_eq!(after.len(), HEADER + BODY_HEADER + RECORD + TRAILER, "one version-4 record");
+    assert_eq!(u16::from_le_bytes([after[8], after[9]]), VERSION, "the first write did not re-seal the store as version 5");
+    assert_eq!(after.len(), HEADER + BODY_HEADER + RECORD + TRAILER, "one record, and no meta section to lengthen it");
     let ks = reopen("v3 reserved reopened", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
     let disk = ks.view(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
     assert_eq!(disk.pending, None);
     assert_eq!(disk.settled, Some(migrated_block), "disk: the settled block was not retained with its figures absent");
-    assert_eq!(ks.upgraded_from(), None, "a store opened at version 4 reports a crossing");
+    assert_eq!(ks.upgraded_from(), None, "a store opened at the current version reports a crossing");
     println!(
         "  version-3 reservation capture: {} bytes read with figures absent, the reserved key re-signs \
          byte-identically to a fresh version-4 store, and the first write re-seals as version {VERSION} \
@@ -1187,11 +1203,14 @@ const RECORD: usize = 20 + 1 + 32 + 64 + 20 + 4 + 1 + 4 + 32 + 1 + 8 + 8;
 /// The Poly1305 tag.
 const TRAILER: usize = 16;
 /// The version this build writes.
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
 /// The version-3 record (without the 17 figures bytes) and version word, for
 /// the captured version-3 files.
 const V3_RECORD: usize = 20 + 1 + 32 + 64 + 20 + 4 + 1 + 4 + 32;
 const V3_VERSION: u16 = 3;
+/// The version-4 pin's version word: written by the earlier build this pin
+/// reproduces.
+const V4_VERSION: u16 = 4;
 /// Version 1's header and trailer widths, for the captured version-1 file.
 const V1_HEADER: usize = 22;
 const V1_TRAILER: usize = 32;
@@ -1313,9 +1332,9 @@ fn a_version_1_store_is_refused_with_upgrade_not_damage() {
     );
 
     let rendered = format!("{}", err.expect("checked above"));
-    // The message names the current version and that a version-3 store is
-    // read and re-sealed.
-    for needle in ["format version 1", "reads version 4", "re-sealing it as version 4", "FRESH directory", "never by rewriting it in place"] {
+    // The message names the current version and that a version-3 or
+    // version-4 store is read and re-sealed.
+    for needle in ["format version 1", "reads version 5", "re-sealing it as version 5", "FRESH directory", "never by rewriting it in place"] {
         assert!(rendered.contains(needle), "the message does not say {needle:?}: {rendered}");
     }
 }
@@ -2496,4 +2515,194 @@ fn unix_existing_store_opens_under_an_execute_only_parent() {
     // Restore access before checking the result so cleanup also works on failure.
     std::fs::set_permissions(root.path(), original).unwrap();
     assert_eq!(opened.unwrap().generation().unwrap(), 0);
+}
+
+/// An account can be named, renamed and unnamed through the typed
+/// accessors; every rule of the key registry is enforced on the way in; the
+/// name rides in the account view; and everything survives a reopen.
+///
+/// * `set_display_name` stores a name and `display_name` reads it back;
+///   `AccountView::name` carries the same answer.
+/// * Two accounts may share a name: identity is the tag.
+/// * A rename replaces; a clear removes, and the cleared account answers
+///   `None` again.
+/// * Overlong, empty, NUL, control-byte and invalid-UTF-8 names are refused
+///   by name: the length refusals are `Range` (the registry declares the
+///   cap), the rest are `InvalidDisplayName`.
+/// * Every path refuses an unknown tag with `NoSuchAccount`.
+/// * A name set before a reopen is still there after it, and a cleared one
+///   stays cleared.
+#[test]
+fn an_account_can_be_named_renamed_and_unnamed_and_the_name_survives_a_reopen() {
+    // A NUL and a tab, spelled as escapes so the source stays printable.
+    const WITH_NUL: &[u8] = b"bad\x00name";
+    const WITH_TAB: &[u8] = b"bad\tname";
+
+    let dir = ScratchDir::new("display-names");
+    let mut ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+    let a = imported_account();
+    let b = derived_account();
+    let tag_a = a.tag();
+    let tag_b = b.tag();
+    ks.add(a).unwrap_or_else(|e| panic!("{e}"));
+    ks.add(b).unwrap_or_else(|e| panic!("{e}"));
+
+    // No account has a name to start.
+    assert_eq!(
+        ks.display_name(&tag_a).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "a fresh account answered with a name"
+    );
+
+    // Set, read back, and read from the view.
+    let _durable = ks.set_display_name(&tag_a, b"receipts").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.display_name(&tag_a).unwrap_or_else(|e| panic!("{e}")),
+        Some("receipts".to_owned()),
+        "the name set was not the name read back"
+    );
+    let view = ks.view(&tag_a).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert_eq!(view.name.as_deref(), Some("receipts"), "the account view does not carry the name");
+    let view = ks.view(&tag_b).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert_eq!(view.name, None, "an unnamed account's view carried a name");
+
+    // Two accounts may share a name.
+    let _durable = ks.set_display_name(&tag_b, b"receipts").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.display_name(&tag_b).unwrap_or_else(|e| panic!("{e}")),
+        Some("receipts".to_owned()),
+        "a duplicate name was refused; naming must never be blocked by an unrelated account"
+    );
+
+    // The registry's refusals, each by name.
+    let refusals: [(&[u8], &str); 5] = [
+        (b"", "length"),
+        (&[b'x'; 129], "length"),
+        (WITH_NUL, "NUL"),
+        (WITH_TAB, "control"),
+        (b"bad\xFF\xFEname", "UTF-8"),
+    ];
+    for (name, what) in refusals {
+        let err = ks
+            .set_display_name(&tag_a, name)
+            .err()
+            .unwrap_or_else(|| panic!("the {what} refusal was not reached"));
+        let refused = match err {
+            Error::Range { what: field, .. } => field == "display name length" && what == "length",
+            Error::InvalidDisplayName { .. } => what != "length",
+            other => panic!("the {what} case was refused as {other:?}, not by the display-name rules"),
+        };
+        assert!(refused, "the {what} case was refused by another rule: {err:?}");
+        assert_eq!(
+            ks.display_name(&tag_a).unwrap_or_else(|e| panic!("{e}")),
+            Some("receipts".to_owned()),
+            "a refused {what} name changed the stored name"
+        );
+    }
+
+    // A rename replaces; a clear removes.
+    let _durable = ks.set_display_name(&tag_a, b"spending").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.display_name(&tag_a).unwrap_or_else(|e| panic!("{e}")),
+        Some("spending".to_owned()),
+        "the rename did not replace the name"
+    );
+    let _durable = ks.clear_display_name(&tag_a).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.display_name(&tag_a).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "the clear did not remove the name"
+    );
+
+    // An unknown tag is refused on every path.
+    let unknown = [0x99u8; 20];
+    assert!(matches!(ks.display_name(&unknown), Err(Error::NoSuchAccount)));
+    assert!(matches!(ks.set_display_name(&unknown, b"x"), Err(Error::NoSuchAccount)));
+    assert!(matches!(ks.clear_display_name(&unknown), Err(Error::NoSuchAccount)));
+
+    // Everything survives a reopen: the shared name and the absence.
+    drop(ks);
+    let ks = reopen("display names", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.display_name(&tag_b).unwrap_or_else(|e| panic!("{e}")),
+        Some("receipts".to_owned()),
+        "the name did not survive the reopen"
+    );
+    assert_eq!(
+        ks.display_name(&tag_a).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "the cleared name came back from disk"
+    );
+}
+
+/// A version-4 store opens unchanged, and its first write re-seals it as
+/// version 5 with its records upgraded byte-identically: the re-sealed image
+/// is the pin's header and record under the new version word, followed by
+/// the name's meta section, and the pin's account still reads.
+#[test]
+fn a_version_4_store_opens_unchanged_and_its_first_write_re_seals_it_as_version_5() {
+    const V4_IMAGE: &[u8] = include_bytes!("../testdata/keystore_v4_snapshot.bin");
+    const PASSWORD: &[u8] = b"pinned-store-password-not-for-real-use";
+    const SALT: [u8; SALT_LEN] = [0x3C; SALT_LEN];
+    const NONCE_SEED: [u8; NONCE_SEED_LEN] = [0xC3; NONCE_SEED_LEN];
+    const MASTER: [u8; SEED_LEN] = [0x7E; SEED_LEN];
+    let unlock = Unlock { password: PASSWORD, nonce_seed: NONCE_SEED };
+
+    assert_eq!(u16::from_le_bytes([V4_IMAGE[8], V4_IMAGE[9]]), V4_VERSION, "premise: the pin is a version-4 image");
+    let dir = ScratchDir::new("v4-crossing");
+    drop(Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}")));
+    write_snapshot(&dir, V4_IMAGE);
+    let ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| {
+        panic!("a version-4 store sealed by an earlier build no longer opens under its own password: {e}")
+    });
+    assert_eq!(ks.upgraded_from(), None, "open reported a crossing before any write");
+    let tag = mochimo_crypto::derive::derive_account_tag(&Secret::new(MASTER), 0);
+    assert_eq!(
+        ks.tags().unwrap_or_else(|e| panic!("{e}")),
+        vec![tag],
+        "the version-4 pin's account is not the one it sealed"
+    );
+    drop(ks);
+    assert_eq!(read_snapshot(&dir), V4_IMAGE, "open rewrote the version-4 store; the read path must not write");
+
+    // The first write re-seals as version 5. The commit's nonce derives from
+    // the generation, so the ciphertext moves with it; the crossing's output
+    // is pinned by building the same state in a fresh version-5 store under
+    // the same entropy and comparing the images byte for byte. That the
+    // record part is the pin's follows from the reproduction test above,
+    // which matches this build's fresh store against the pin outside the
+    // version word.
+    let mut ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("{e}"));
+    let _durable = ks.set_display_name(&tag, b"migrated").unwrap_or_else(|e| panic!("the first write over a version-4 store was refused: {e}"));
+    assert_eq!(ks.upgraded_from(), Some(V4_VERSION), "the handle does not report the 4 -> 5 crossing");
+    drop(ks);
+    let crossed = read_snapshot(&dir);
+    assert_eq!(u16::from_le_bytes([crossed[8], crossed[9]]), VERSION, "the first write did not re-seal the store as version 5");
+    let fresh_dir = ScratchDir::new("v4-crossing-fresh");
+    {
+        let mut fresh = Keystore::create(
+            fresh_dir.path(),
+            &Init { password: PASSWORD, salt: SALT, nonce_seed: NONCE_SEED, kdf: Kdf::RECOMMENDED },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let m = Secret::new(MASTER);
+        let _durable = fresh.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
+        fresh.add(Account::derive(&m, 0)).unwrap_or_else(|e| panic!("{e}"));
+        let _durable = fresh.set_display_name(&tag, b"migrated").unwrap_or_else(|e| panic!("{e}"));
+    }
+    let fresh = fresh_dir.snapshot_bytes_under(PASSWORD);
+    assert_eq!(
+        crossed,
+        fresh,
+        "the version-4 store's first write did not produce, byte for byte, what this build \
+         writes for the same state at the same generation: the re-seal is not an ordinary \
+         version-5 commit"
+    );
+    let again = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("the re-sealed store does not reopen: {e}"));
+    assert_eq!(again.upgraded_from(), None, "a store opened at the current version reports a crossing");
+    assert_eq!(
+        again.display_name(&tag).unwrap_or_else(|e| panic!("{e}")),
+        Some("migrated".to_owned()),
+        "the name written across the crossing did not survive it"
+    );
 }

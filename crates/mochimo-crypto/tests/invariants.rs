@@ -1934,7 +1934,7 @@ fn no_wallet_visible_fn_hands_out_a_wots_signature() {
         (
             "cli/mod.rs::decide",
             Class::Entrypoint,
-            "the CLI's dispatch: it opens a Wallet -- which reconciles every account, partitions              them, and refuses outright only when none reconciled -- and calls              the wallet's own methods, so every route to a signature it has is one the gate              already holds. It hands back a Report, which is text and an exit code; nothing a              signature can be read out of. Eleven commands return before a Wallet exists              (`address`, `restore`, `discover`, `status`, `reconcile`, `submit` and the five              read-only verbs), and `create` never reaches this function at all because there is              no store to hand it; none of those paths signs --              the_cli_cannot_reach_around_the_wallet checks both halves mechanically",
+            "the CLI's dispatch: it opens a Wallet -- which reconciles every account, partitions              them, and refuses outright only when none reconciled -- and calls              the wallet's own methods, so every route to a signature it has is one the gate              already holds. It hands back a Report, which is text and an exit code; nothing a              signature can be read out of. Twelve commands return before a Wallet exists              (`address`, `rename`, `restore`, `discover`, `status`, `reconcile`, `submit` and              the five read-only verbs), and `create` never reaches this function at all because              there is no store to hand it; none of those paths signs --              the_cli_cannot_reach_around_the_wallet checks both halves mechanically",
         ),
     ];
     let mut unlisted: Vec<String> = Vec::new();
@@ -5566,6 +5566,14 @@ const DECLARED_UNRESOLVED_SRC_NAMES: &[(&str, &str)] = &[
          have three-segment names and never reached this table.",
     ),
     (
+        "keystore_v5_named_snapshot",
+        "a testdata file name, `testdata/keystore_v5_named_snapshot.bin`: \
+         the version-5 capture with a display name set, embedded by `format.rs`'s fixture-pin test \
+         through `include_bytes!`. A file name and no `fn` carries it; a renamed file is a compile \
+         error at the `include_bytes!`, not a dangling citation. The bare v5 capture \
+         (`keystore_v5_snapshot`) has a three-segment name and never reached this table.",
+    ),
+    (
         "account_literal_is_not_constructible",
         "a trybuild compile-fail case, `ui/fail/account_literal_is_not_constructible.rs`. \
          Case stems are file names and no `fn` carries them; the partition test reads the \
@@ -8040,7 +8048,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         ".expect()",
-        40,
+        50,
         "inside the #[cfg(test)] KAT module: unwrapping encode/parse on the \
          known-good image, and `Account::import` on the fixture pair the KAT \
          builds its imported record from. Encryption at rest added ten, all in the \
@@ -8053,12 +8061,16 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          -- every read goes through a bounded cursor and every failure is a \
          Result, and that is unchanged by the AEAD: `crypt`'s \
          two entry points return `Result` and its one unreachable arm is a \
-         zero rather than a panic.",
+         zero rather than a panic. Format version 5 added ten: the \
+         meta-section round-trip test's parse, its two orphan-entry lookups \
+         and its metadata-free control's parse; the v5 fixture pin's two \
+         parses and its account-slot lookup; and `decrypted_body`'s two, \
+         which decrypts a capture so the pin can assert plaintext bytes.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert!",
-        32,
+        40,
         "same #[cfg(test)] KAT module: the malformation rows (each prefix \
          truncation and the variant-specific refusals), which format v2 grew by \
          the derived first-key padding, the two imported-record \
@@ -8073,7 +8085,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert_eq!",
-        67,
+        93,
         "same #[cfg(test)] KAT module: the hand-assembled image against \
          encode, the parsed fields against the literals, and the \
          image length against the closed formula plus the captured v1 \
@@ -8085,7 +8097,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          `the_nonce_does_not_repeat_across_a_forked_store`'s closing arm, \
          asserting `nonce_for` is a function at all -- without it the two \
          inequalities above it are satisfied by a nonce that simply varies, \
-         and nothing repeatable was shown. The anchors added eighteen: the RFC 9106 tag through `crypt::argon2id_v13`, the bridge's agreement, and sixteen in the provenance test and its helpers -- two file hashes, two column-zero heading counts, three label-uniqueness counts, the one-vector and one-tag floors, five RFC 9106 byte runs, the RFC 8439 tag count and its parsed tag. The encoder refusal added four: `image_len(MAX_ACCOUNTS) == MAX_IMAGE_LEN` -- the arm the image-cap defect fails, and the reason the test exists -- and `image_len(0) == MIN_IMAGE_LEN`; and the encode-refusal test's round trip of a consistent reservation, `wots_index` and `pending` each read back. The version refusal added one: the captured version-2 file's verdict -- `UnsupportedVersion` naming its first account -- beside the forged-word arm that names none. Format version 4 added fifteen: nine in the dispatch test -- `read_header` on the v3 pin (version 3, `Kdf::RECOMMENDED`) and the reserved capture read through the public parser (its generation, one derived slot, index 1, the open reservation with `figures: None`, no settled block) -- five in the encode-refusal test's round trips (the figures read back, the migrated shape's `None`, the settled block and both index fields), and one in the both-blocks test (each half alone seals and reads back as itself). The SDK record kind added one: the round-trip test's count of SDK records, which the two-account image must hold none of.",
+         and nothing repeatable was shown. The anchors added eighteen: the RFC 9106 tag through `crypt::argon2id_v13`, the bridge's agreement, and sixteen in the provenance test and its helpers -- two file hashes, two column-zero heading counts, three label-uniqueness counts, the one-vector and one-tag floors, five RFC 9106 byte runs, the RFC 8439 tag count and its parsed tag. The encoder refusal added four: `image_len(MAX_ACCOUNTS) == MAX_IMAGE_LEN` -- the arm the image-cap defect fails, and the reason the test exists -- and `image_len(0) == MIN_IMAGE_LEN`; and the encode-refusal test's round trip of a consistent reservation, `wots_index` and `pending` each read back. The version refusal added one: the captured version-2 file's verdict -- `UnsupportedVersion` naming its first account -- beside the forged-word arm that names none. Format version 4 added fifteen: nine in the dispatch test -- `read_header` on the v3 pin (version 3, `Kdf::RECOMMENDED`) and the reserved capture read through the public parser (its generation, one derived slot, index 1, the open reservation with `figures: None`, no settled block) -- five in the encode-refusal test's round trips (the figures read back, the migrated shape's `None`, the settled block and both index fields), and one in the both-blocks test (each half alone seals and reads back as itself). The SDK record kind added one: the round-trip test's count of SDK records, which the two-account image must hold none of. Format version 5 added twenty-six: the meta-section round-trip test's image-length decomposition and its parse verdicts (the two accounts' entries, the orphan's, the metadata-free control's length and empty meta); the v5 fixture pin's version words, byte decompositions, meta-section bytes at their offsets, generation, record count and the captured name; and the bare capture's magic and length.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
@@ -9665,10 +9677,13 @@ fn the_cli_cannot_reach_around_the_wallet() {
 
     /// Forbidden in every CLI file, with why.
     ///
-    /// `store_mut` is not listed because no such method exists; its absence
-    /// is asserted over `wallet.rs` below.
-    const FORBIDDEN: [(&str, &str); 7] = [
+    /// `.store_mut(` is listed since the wallet gained the accessor: a
+    /// pre-gate command holds a store of its own, and a post-wallet command
+    /// goes through the wallet's methods, so no CLI file has a reason to
+    /// take the mutable borrow whose gate judgment it did not make.
+    const FORBIDDEN: [(&str, &str); 8] = [
         (".into_parts(", "takes the keystore back out of the gated type"),
+        ("store_mut(", "the wallet's mutable store accessor; the CLI's mutable stores come from `Keystore::open` before the gate"),
         (".persist_advance(", "reserves an index with no plan behind it"),
         (
             ".persist_advance_to(",
@@ -9690,26 +9705,32 @@ fn the_cli_cannot_reach_around_the_wallet() {
     /// member may write. `advance_after_operator_review(` has no leading dot:
     /// it is a free function in `recon` as well as a `Wallet` method, and
     /// either spelling outside `reconcile` is the defect.
-    const STORE_WRITERS: [(&str, &[&str]); 4] = [
+    const STORE_WRITERS: [(&str, &[&str]); 6] = [
         (".add(", &["src/cli/create.rs", "src/cli/restore.rs", "src/cli/add.rs"]),
         ("advance_after_operator_review(", &["src/cli/reconcile.rs"]),
         ("rollback_after_operator_review(", &["src/cli/reconcile.rs"]),
         ("Keystore::create", &["src/cli/create.rs"]),
+        (
+            ".set_display_name(",
+            &["src/cli/create.rs", "src/cli/add.rs", "src/cli/names.rs"],
+        ),
+        (".clear_display_name(", &["src/cli/names.rs"]),
     ];
 
     /// The modules that run before a `Wallet` exists. Each must name no
     /// `Wallet` and no signer, so none holds a wallet and a mutable store at
     /// once, and its only store writes are those STORE_WRITERS permits.
     ///
-    /// `create`, `add` and `address` need no reconciled state; `restore`
-    /// constructs one; `reconcile` repairs one (through a function taking an
-    /// `OperatorAcknowledgement` built from a `Divergence`) and so cannot run
-    /// behind a constructor that refuses that state; `discover` asks the node
-    /// about tags the store does not hold.
-    const PRE_GATE: [&str; 6] = [
+    /// `create`, `add`, `address` and `rename` need no reconciled state;
+    /// `restore` constructs one; `reconcile` repairs one (through a function
+    /// taking an `OperatorAcknowledgement` built from a `Divergence`) and so
+    /// cannot run behind a constructor that refuses that state; `discover`
+    /// asks the node about tags the store does not hold.
+    const PRE_GATE: [&str; 7] = [
         "src/cli/create.rs",
         "src/cli/add.rs",
         "src/cli/address.rs",
+        "src/cli/names.rs",
         "src/cli/discover.rs",
         "src/cli/restore.rs",
         "src/cli/reconcile.rs",
@@ -9917,13 +9938,18 @@ fn the_cli_cannot_reach_around_the_wallet() {
         PRE_GATE.len()
     );
 
-    // There is no `store_mut` on `Wallet`. Controlled by the read-only
-    // accessor, which must be present, so a `wallet.rs` that lost both does
+    // `store_mut` exists on `Wallet`, for metadata management, and its
+    // danger is fenced: the CLI is forbidden from taking it (a FORBIDDEN row
+    // below), so the only route a command has to a mutable store is still
+    // `Keystore::open`, which the pre-gate commands hold. The read-only
+    // accessor must be present too, so a `wallet.rs` that lost either does
     // not pass.
     let wallet = all_named("mochimo-crypto/src/wallet.rs");
     assert!(
-        !wallet.contains("fn store_mut"),
-        "`Wallet::store_mut` exists. The CLI containment scan is written on the premise that          the only way to a mutable store is `Keystore::open`, which restore alone calls; a          `store_mut` hands one out from inside a reconciled wallet and defeats it."
+        wallet.contains("fn store_mut"),
+        "`Wallet::store_mut` is gone. The keystore's metadata accessors are reachable \
+         from a wallet only through it; a consumer holding a Wallet could not manage \
+         display names without disassembling the wallet."
     );
     assert!(
         wallet.contains("fn store("),

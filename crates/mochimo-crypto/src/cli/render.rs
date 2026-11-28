@@ -35,7 +35,11 @@ fn upgrade(upgraded: Upgraded) -> String {
     }
 }
 
-fn balance(accounts: &[AccountLine], awaiting: &[AwaitingBalance]) -> Report {
+fn balance(
+    accounts: &[AccountLine],
+    awaiting: &[AwaitingBalance],
+    names: &super::names::Names,
+) -> Report {
     if accounts.is_empty() && awaiting.is_empty() {
         return Report::ok("no accounts in this store.".into());
     }
@@ -53,18 +57,25 @@ fn balance(accounts: &[AccountLine], awaiting: &[AwaitingBalance]) -> Report {
     }
     rows.extend(rest.map(Row::Awaiting));
     for row in &rows {
+        let (tag, name) = match row {
+            Row::Awaiting(a) => (&a.tag, names.get(&a.tag)),
+            Row::Reconciled(line) => (&line.tag, names.get(&line.tag)),
+        };
         match row {
-            Row::Awaiting(a) => match balance_row(&mut out, &a.tag, 0, 0, "awaiting balance") {
-                Ok(()) => {}
-                Err(report) => return report,
-            },
-            Row::Reconciled(AccountLine { tag, status }) => {
+            Row::Awaiting(_) => {
+                match balance_row(&mut out, tag, 0, 0, "awaiting balance", name) {
+                    Ok(()) => {}
+                    Err(report) => return report,
+                }
+            }
+            Row::Reconciled(AccountLine { tag, status, .. }) => {
                 match balance_row(
                     &mut out,
                     tag,
                     status.balance(),
                     status.index().get(),
                     &state_of(status),
+                    name,
                 ) {
                     Ok(()) => {}
                     Err(report) => return report,
@@ -106,22 +117,27 @@ enum Row<'a> {
 
 /// One row of the balance listing, shared by reconciled and awaiting
 /// accounts: the destination, the spendable balance in nanoMCM, the key
-/// position and the state. The two kinds of row differ only in the state
-/// and in the figures an awaiting account always carries (zero, at
-/// position 0).
+/// position, the state, and the account's name when it has one. The two
+/// kinds of row differ only in the state and in the figures an awaiting
+/// account always carries (zero, at position 0).
 fn balance_row(
     out: &mut String,
     tag: &Tag,
     balance: u64,
     index: u32,
     state: &str,
+    name: Option<&str>,
 ) -> Result<(), Report> {
     let dest = match destination(tag) {
         Ok(d) => d,
         Err(e) => return Err(cannot_render(tag, &e)),
     };
+    let named = match name {
+        Some(name) => format!("  name {name}"),
+        None => String::new(),
+    };
     out.push_str(&format!(
-        "{dest:<width$}  {balance:>20} nanoMCM spendable  index {index}  {state}\n",
+        "{dest:<width$}  {balance:>20} nanoMCM spendable  index {index}  {state}{named}\n",
         width = crate::addr::TAG_BASE58_MAX_CHARS
     ));
     Ok(())
@@ -141,8 +157,12 @@ fn accounts(held: &[super::address::Held]) -> Report {
             Ok(d) => d,
             Err(e) => return cannot_render(&h.tag, &e),
         };
+        let named = match &h.name {
+            Some(name) => format!("  name {name}"),
+            None => String::new(),
+        };
         out.push_str(&format!(
-            "  {dest:<width$}  index {}  {}\n",
+            "  {dest:<width$}  index {}  {}{named}\n",
             h.index.get(),
             match h.kind {
                 crate::account::AccountKind::Derived => "derived",
@@ -176,7 +196,11 @@ pub fn render(decided: &Decided) -> Report {
 
 fn outcome(outcome: &Outcome) -> Report {
     match outcome {
-        Outcome::Balance { accounts: a, awaiting } => balance(a, awaiting),
+        Outcome::Balance {
+            accounts: a,
+            awaiting,
+            names,
+        } => balance(a, awaiting, names),
         Outcome::Accounts { held } => accounts(held),
 
         Outcome::Address {
@@ -220,6 +244,23 @@ fn outcome(outcome: &Outcome) -> Report {
                  awaiting balance\".",
                 added.account,
                 hex_bytes(&added.address)
+            ))
+        }
+
+        Outcome::Renamed { renamed, upgraded } => {
+            let dest = match destination(&renamed.tag) {
+                Ok(d) => d,
+                Err(e) => return cannot_render(&renamed.tag, &e),
+            };
+            let what = match &renamed.name {
+                Some(name) => format!("named account {dest}: {name}"),
+                None => format!("cleared the name of account {dest}: it is identified by its tag alone"),
+            };
+            Report::ok(format!(
+                "{what}\n\nThe name is stored encrypted with the records, shown on every page \
+                 that lists accounts, and never used to address the account: commands take the \
+                 tag.{}",
+                upgrade(*upgraded)
             ))
         }
 
@@ -296,6 +337,13 @@ fn outcome(outcome: &Outcome) -> Report {
              cannot be mistaken for somewhere to send funds.\n  `create` makes an account; \
              `add --account N` stores one before it is funded; `restore --account N` adds one the \
              chain already knows; `address` with no argument lists what is here.",
+            hex_bytes(tag)
+        )),
+
+        Outcome::NoAccountToRename { tag } => Report::refused(format!(
+            "no account for the tag {} in this store -- that is the tag you named, in hex so it \
+             cannot be mistaken for somewhere to send funds. Nothing was renamed.\n  `address` \
+             with no argument lists what is here, and `balance` shows each account's name.",
             hex_bytes(tag)
         )),
 

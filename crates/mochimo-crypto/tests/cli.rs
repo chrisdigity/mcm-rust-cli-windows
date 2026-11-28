@@ -1537,7 +1537,7 @@ fn tag_destination() -> String {
 /// destination, the address and the awaiting note, and asks no node.
 #[test]
 fn add_defaults_to_the_highest_stored_index_plus_one() {
-    let (dir, r) = run_on_keeping("cli-add-default", Chain::new(&[]), &Command::Add { account: None });
+    let (dir, r) = run_on_keeping("cli-add-default", Chain::new(&[]), &Command::Add { account: None, name: None });
     assert_eq!(r.code, Code::Ok, "add refused:\n{}", r.text);
     let tag1 = mochimo_crypto::derive::derive_account_tag(&master(), 1);
     let dest1 = mochimo_crypto::addr::tag_to_base58(&tag1).unwrap_or_else(|e| panic!("{e}"));
@@ -1567,7 +1567,7 @@ fn add_defaults_to_the_highest_stored_index_plus_one() {
 #[test]
 fn add_takes_an_explicit_index_and_refuses_one_already_stored() {
     // An explicit index is stored as asked.
-    let r0 = run_on("cli-add-explicit-0", Chain::new(&[]), &Command::Add { account: Some(5) });
+    let r0 = run_on("cli-add-explicit-0", Chain::new(&[]), &Command::Add { account: Some(5), name: None });
     assert_eq!(r0.code, Code::Ok, "add --account 5 refused:\n{}", r0.text);
     assert_says(&r0, "added account 5", "the explicit index");
     // The default then follows the explicit index: 5 + 1. The store here is
@@ -1577,7 +1577,7 @@ fn add_takes_an_explicit_index_and_refuses_one_already_stored() {
         let mut ks = Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
         let _ = ks.adopt_master(&master()).unwrap_or_else(|e| panic!("{e}"));
         ks.add(Account::derive(&master(), 5)).unwrap_or_else(|e| panic!("{e}"));
-        let r = cli::run(ks, MeshClient::new(Chain::new(&[])), &Command::Add { account: None });
+        let r = cli::run(ks, MeshClient::new(Chain::new(&[])), &Command::Add { account: None, name: None });
         (dir, r)
     };
     drop(dir1);
@@ -1588,7 +1588,7 @@ fn add_takes_an_explicit_index_and_refuses_one_already_stored() {
     let r2 = run_on(
         "cli-add-dup",
         Chain::new(&[]),
-        &Command::Add { account: Some(0) },
+        &Command::Add { account: Some(0), name: None },
     );
     assert_eq!(r2.code, Code::Refused, "a duplicate add did not refuse:\n{}", r2.text);
     assert_says(&r2, "already in this store", "the duplicate refusal");
@@ -1597,7 +1597,7 @@ fn add_takes_an_explicit_index_and_refuses_one_already_stored() {
     // A store with no master cannot derive, and says so.
     let dir3 = ScratchDir::new("cli-add-nomaster");
     let ks3 = Keystore::create(dir3.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
-    let r3 = cli::run(ks3, MeshClient::new(Chain::new(&[])), &Command::Add { account: None });
+    let r3 = cli::run(ks3, MeshClient::new(Chain::new(&[])), &Command::Add { account: None, name: None });
     assert_eq!(r3.code, Code::Refused, "{}", r3.text);
     assert_says(&r3, "no master seed", "the no-master refusal");
 }
@@ -1719,7 +1719,7 @@ fn add_asks_no_node() {
     let chain = Chain::new(&[]);
     let calls = chain.call_count();
     let (_dir, ks) = store("cli-add-silent");
-    let r = cli::run(ks, MeshClient::new(chain), &Command::Add { account: None });
+    let r = cli::run(ks, MeshClient::new(chain), &Command::Add { account: None, name: None });
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert_eq!(calls.get(), 0, "add dialed the node {} time(s)", calls.get());
 }
@@ -2034,7 +2034,7 @@ fn enum_variants(src: &str, header: &str) -> usize {
 
 /// `--node` is required exactly where a node is used, and the help says so.
 ///
-/// `create`, `add` and `address` need no node. The rule is
+/// `create`, `add`, `address` and `rename` need no node. The rule is
 /// `Command::needs_node`, whose `match` has no wildcard, so a new verb must
 /// decide.
 ///
@@ -2044,15 +2044,16 @@ fn enum_variants(src: &str, header: &str) -> usize {
 /// `node: None`; with it every verb parses and keeps it. The usage text is
 /// then checked against the same rule.
 #[test]
-fn only_create_add_and_address_parse_without_a_node() {
+fn only_create_add_address_and_rename_parse_without_a_node() {
     let tag = prefixed(&TAG);
     let to = prefixed(&TO);
     let hash = "0x18593f2f13964e5e2a07f147a7d706292f5638b3894daff55eecf3b1b812ccaf";
     let cold_claim = ["claim", tag.as_str(), "5"];
-    let verbs: [(&str, Vec<&str>, bool); 27] = [
+    let verbs: [(&str, Vec<&str>, bool); 28] = [
         ("create", vec!["create"], false),
         ("add", vec!["add"], false),
         ("address", vec!["address"], false),
+        ("rename", vec!["rename", &tag, "savings"], false),
         ("balance", vec!["balance"], true),
         ("send", vec!["send", &tag, &to, "1"], true),
         ("settle", vec!["settle", &tag], true),
@@ -2178,7 +2179,7 @@ fn only_create_add_and_address_parse_without_a_node() {
         }
     }
     assert_eq!(walked, verbs.len(), "the walk did not cover every verb");
-    assert_eq!(without, 3, "exactly create, add and address run without a node");
+    assert_eq!(without, 4, "exactly create, add, address and rename run without a node");
 
     // The help text must match the parser: the usage line marks the flag
     // optional and the closing sentence names the three commands that do not
@@ -2189,8 +2190,8 @@ fn only_create_add_and_address_parse_without_a_node() {
         "the usage line does not mark --node optional: {usage:?}"
     );
     assert!(
-        args::HELP.contains("create, add and address need no `--node`"),
-        "the help's closing sentence no longer says which three commands run without a node"
+        args::HELP.contains("create, add, address and rename need no `--node`"),
+        "the help's closing sentence no longer says which four commands run without a node"
     );
     println!("CLI node requirement: {walked} verb(s) walked, {without} run without a node");
 }
@@ -2243,6 +2244,7 @@ fn create_here(dir: &std::path::Path, words: &str) -> mochimo_crypto::Result<cre
         keystore_harness::TEST_PASSWORD_STR,
         keystore_harness::TEST_SALT,
         keystore_harness::TEST_NONCE_SEED,
+        None,
     )
 }
 
@@ -2356,6 +2358,7 @@ fn create_refuses_a_short_password_and_writes_nothing() {
         &wide,
         keystore_harness::TEST_SALT,
         keystore_harness::TEST_NONCE_SEED,
+        None,
     )
     .err();
     assert!(
@@ -2395,6 +2398,7 @@ fn create_refuses_a_short_password_and_writes_nothing() {
         &at_floor,
         keystore_harness::TEST_SALT,
         keystore_harness::TEST_NONCE_SEED,
+        None,
     )
     .unwrap_or_else(|e| panic!("{MIN_PASSWORD_LEN} accented characters were refused by the library entry point: {e}"));
     assert!(dir2.path().join("accounts.mks").exists(), "the control wrote no store");
@@ -2429,6 +2433,7 @@ fn orchestrate_refuses_a_short_password_before_a_phrase_exists() {
     let r = create_cmd::orchestrate(
         &target,
         false,
+        None,
         || {
             *taken.borrow_mut() = true;
             Ok(zeroize::Zeroizing::new(test_create_entropy()))
@@ -2796,6 +2801,7 @@ fn create_without_a_terminal_writes_nothing_and_shows_no_phrase() {
     let r = create_cmd::orchestrate(
         &target,
         false,
+        None,
         || {
             *taken.borrow_mut() = true;
             Ok(zeroize::Zeroizing::new(test_create_entropy()))
@@ -2859,6 +2865,7 @@ fn create_from_phrase_warns_about_the_derivation_scheme_before_any_read() {
     let r = create_cmd::orchestrate(
         dir.path(),
         true,
+        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || Ok(Recorder::new(log, Vec::new())),
     );
@@ -2912,6 +2919,7 @@ fn create_with_a_terminal_writes_the_store_and_shows_the_phrase_once() {
     let r = create_cmd::orchestrate(
         &target,
         false,
+        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || {
             Ok(Recorder::new(log, password_then(vec![answer])))
@@ -2956,6 +2964,7 @@ fn a_wrong_confirmation_refuses_and_leaves_nothing_on_disk() {
     let r = create_cmd::orchestrate(
         &target,
         false,
+        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || {
             Ok(Recorder::new(log, password_then(vec!["abandon abandon abandon".into()])))
@@ -3008,6 +3017,7 @@ fn a_display_that_fails_refuses_with_nothing_written() {
     let r = create_cmd::orchestrate(
         &target,
         false,
+        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || {
             Ok(Mute {
@@ -3067,6 +3077,7 @@ fn a_refused_phrase_leaves_nothing_on_disk() {
     let r = create_cmd::orchestrate(
         dir2.path(),
         true,
+        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || Ok(Recorder::new(log, password_then(vec![bad.clone()]))),
     );
@@ -3810,6 +3821,7 @@ fn a_wrong_confirmation_names_the_route_back_and_no_destination() {
     let r = create_cmd::orchestrate(
         &target,
         false,
+        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || Ok(Recorder::new(log, password_then(vec!["abandon abandon abandon".into()]))),
     );
@@ -3855,6 +3867,7 @@ fn the_confirmation_is_read_visibly_and_a_supplied_phrase_is_not() {
     let r = create_cmd::orchestrate(
         dir.path(),
         false,
+        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || Ok(Recorder::watching(log, password_then(vec![expected_confirmation()]), rl)),
     );
@@ -3893,6 +3906,7 @@ fn the_confirmation_is_read_visibly_and_a_supplied_phrase_is_not() {
     let r2 = create_cmd::orchestrate(
         dir2.path(),
         true,
+        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || Ok(Recorder::watching(log2, password_then(vec![phrase.expose().to_string()]), rl2)),
     );
@@ -6375,7 +6389,7 @@ fn status_and_balance_render_the_reserved_figures_on_their_own_lines_beside_the_
 #[test]
 fn a_migrated_store_says_its_figures_were_not_recorded_and_is_resealed_by_its_first_write() {
     const IMAGE: &[u8] = include_bytes!("../testdata/keystore_v3_reserved_snapshot.bin");
-    const UPGRADE: &str = "written in format version 4";
+    const UPGRADE: &str = "written in format version 5";
     let dir = ScratchDir::new("p13-migrated");
     drop(keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}")));
     dir.write_snapshot(IMAGE);
@@ -6401,8 +6415,8 @@ fn a_migrated_store_says_its_figures_were_not_recorded_and_is_resealed_by_its_fi
     assert!(settle.text.contains(UPGRADE) && settle.text.contains("older build"), "the command that made the first write did not announce the crossing:\n{}", settle.text);
     assert!(settle.index == 1 && !settle.pending, "settle left the store in the wrong state");
     let after = dir.snapshot_bytes();
-    assert_eq!(u16::from_le_bytes([after[8], after[9]]), 4, "the first write did not re-seal the store as version 4");
-    assert_eq!(after.len(), 51 + 45 + 195 + 16, "one version-4 record");
+    assert_eq!(u16::from_le_bytes([after[8], after[9]]), 5, "the first write did not re-seal the store as version 5");
+    assert_eq!(after.len(), 51 + 45 + 195 + 16, "one record, and no meta section to lengthen it");
 
     let again = p10_child_session_run(dir.path(), "status", 4_000_000, 1, 100, None);
     assert_eq!(again.code, 0, "{}", again.text);
@@ -8840,4 +8854,239 @@ fn delegate_changes_above_the_trigger_are_dust_proof_and_need_no_stake_fields() 
     let r = run_on("cli-cdlg-v41", chain, &validator(ValidatorOp::ClearDelegate, false, None));
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert_says(&r, "clear-delegate (v4.1 dust-proof form)", "clear-delegate above the trigger");
+}
+
+// ---------------------------------------------------------------------------
+// rename: display names end to end at the CLI
+// ---------------------------------------------------------------------------
+
+/// The V3_RESERVED capture, prepared into a scratch directory: a version-3
+/// store with one account and an open reservation, sealed under the harness
+/// password. A rename on it both proves the crossing report and labels a
+/// store whose account cannot be written (the meta section never overlaps a
+/// record).
+fn prepared_v3_reserved(name: &str) -> ScratchDir {
+    const IMAGE: &[u8] = include_bytes!("../testdata/keystore_v3_reserved_snapshot.bin");
+    let dir = ScratchDir::new(name);
+    drop(keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}")));
+    dir.write_snapshot(IMAGE);
+    dir
+}
+
+/// Run one command over a prepared store and a scripted chain.
+fn run_prepared(dir: &ScratchDir, chain: Chain, cmd: &Command) -> cli::Report {
+    let ks = keystore_harness::open(dir.path()).unwrap_or_else(|e| panic!("open the prepared store: {e}"));
+    cli::run(ks, MeshClient::new(chain), cmd)
+}
+
+/// `rename` sets a name, reports it, and the name survives a reopen; the
+/// account with an open reservation is named too, because a rename writes
+/// the meta section and no record. The re-seal note reports the crossing.
+#[test]
+fn rename_sets_a_name_reports_it_and_it_survives_a_reopen() {
+    let dir = prepared_v3_reserved("cli-rename-set");
+    let r = run_prepared(
+        &dir,
+        Chain::new(&[]),
+        &Command::Rename { tag: keystore_harness::IMPORTED_TAG, name: Some("savings".into()) },
+    );
+    assert_eq!(r.code, Code::Ok, "rename refused:\n{}", r.text);
+    assert_says(&r, "savings", "the name it set");
+    assert_says(&r, "written in format version 5", "the re-seal note: the first write crossed 3 -> 5");
+    assert_says(&r, "it was version 3", "the version it crossed from");
+    // On disk: version 5, and the name reads back through the store.
+    let crossed = dir.snapshot_bytes();
+    assert_eq!(u16::from_le_bytes([crossed[8], crossed[9]]), 5, "the rename did not re-seal the store as version 5");
+    let ks = reopen("cli rename readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.display_name(&keystore_harness::IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")),
+        Some("savings".to_owned()),
+        "the name did not survive the reopen"
+    );
+    let view = ks
+        .view(&keystore_harness::IMPORTED_TAG)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("gone"));
+    assert!(view.pending.is_some(), "the reservation did not survive the rename");
+    assert_eq!(view.name.as_deref(), Some("savings"), "the account view does not carry the name");
+}
+
+/// `rename --clear` removes the name and says so; the account returns to
+/// being identified by its tag alone. On a reconciled account the balance
+/// row carries the name while it exists and loses it after the clear.
+#[test]
+fn rename_clear_removes_the_name_and_says_so() {
+    let reconciled = || Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000))]);
+    let (dir, _ks) = run_on_keeping(
+        "cli-rename-clear",
+        reconciled(),
+        &Command::Rename { tag: TAG, name: Some("savings".into()) },
+    );
+    let balance = run_prepared(&dir, reconciled(), &Command::Balance);
+    assert_eq!(balance.code, Code::Ok, "{}", balance.text);
+    assert_says(&balance, "name savings", "the balance row's name");
+    let r = run_prepared(&dir, reconciled(), &Command::Rename { tag: TAG, name: None });
+    assert_eq!(r.code, Code::Ok, "rename --clear refused:\n{}", r.text);
+    assert_says(&r, "cleared the name", "the clear");
+    assert!(!r.text.contains("savings"), "the clear printed the old name:\n{}", r.text);
+    let cleared = run_prepared(&dir, Chain::new(&[]), &Command::Balance);
+    assert!(!cleared.text.contains("name savings"), "the name outlived its clear:\n{}", cleared.text);
+    let ks = reopen("cli rename clear readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.display_name(&TAG).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "the name survived its own clear"
+    );
+}
+
+/// `rename` refuses a tag the store does not hold and a name the registry's
+/// rules refuse, each with its own message and exit 3.
+#[test]
+fn rename_refuses_an_unknown_tag_and_a_rule_breaking_name() {
+    let unknown = [0x99u8; ADDR_TAG_LEN];
+    let r0 = run_on("cli-rename-unknown", Chain::new(&[]), &Command::Rename { tag: unknown, name: Some("x".into()) });
+    assert_eq!(r0.code, Code::Refused, "an unknown tag was not refused:\n{}", r0.text);
+    assert_says(&r0, "no account for the tag", "the unknown tag");
+    let empty = String::new();
+    let r1 = run_on("cli-rename-empty", Chain::new(&[]), &Command::Rename { tag: TAG, name: Some(empty) });
+    assert_eq!(r1.code, Code::Refused, "an empty name was not refused:\n{}", r1.text);
+    assert_says(&r1, "display name length", "the empty name's length refusal");
+    let r2 = run_on("cli-rename-overlong", Chain::new(&[]), &Command::Rename { tag: TAG, name: Some("x".repeat(129)) });
+    assert_eq!(r2.code, Code::Refused, "an overlong name was not refused:\n{}", r2.text);
+    assert_says(&r2, "display name length", "the overlong name's length refusal");
+    let r3 = run_on("cli-rename-control", Chain::new(&[]), &Command::Rename { tag: TAG, name: Some("bad\tname".into()) });
+    assert_eq!(r3.code, Code::Refused, "a control byte was not refused:\n{}", r3.text);
+    assert_says(&r3, "control byte", "the control byte");
+}
+
+/// `add --name` labels the account from birth; `balance` shows the name on
+/// the awaiting row and the accounts listing shows it too. The name
+/// survives a reopen.
+#[test]
+fn add_names_the_account_and_the_listings_show_it() {
+    let (dir, r) = run_on_keeping(
+        "cli-add-named",
+        Chain::new(&[]),
+        &Command::Add { account: None, name: Some("receive".into()) },
+    );
+    assert_eq!(r.code, Code::Ok, "add --name refused:\n{}", r.text);
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&master(), 1);
+    let balance = run_prepared(&dir, Chain::new(&[]), &Command::Balance);
+    assert_eq!(balance.code, Code::Ok, "{}", balance.text);
+    assert_says(&balance, "name receive", "the balance row's name");
+    assert!(balance.text.contains(&tag_destination()), "the balance row lost the destination:\n{}", balance.text);
+    let listing = run_prepared(&dir, Chain::new(&[]), &Command::Address { tag: None, account: None });
+    assert_eq!(listing.code, Code::Ok, "{}", listing.text);
+    assert_says(&listing, "name receive", "the accounts listing's name");
+    let ks = reopen("cli add named readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.display_name(&tag1).unwrap_or_else(|e| panic!("{e}")),
+        Some("receive".to_owned()),
+        "the name did not survive the reopen"
+    );
+}
+
+/// `add --name` with a name the rules refuse is refused and stores nothing.
+#[test]
+fn add_refuses_a_rule_breaking_name_and_stores_nothing() {
+    let (dir, r) = run_on_keeping(
+        "cli-add-bad-name",
+        Chain::new(&[]),
+        &Command::Add { account: None, name: Some("bad\tname".into()) },
+    );
+    assert_eq!(r.code, Code::Refused, "the control byte was not refused:\n{}", r.text);
+    assert_says(&r, "control byte", "the control byte");
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&master(), 1);
+    let ks = reopen("cli add bad name readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        ks.view(&tag1).unwrap_or_else(|e| panic!("{e}")).is_none(),
+        "a refused add stored the account anyway"
+    );
+}
+
+/// `create --name` labels account 0 from birth, and the store's account
+/// carries it after a reopen.
+#[test]
+fn create_names_account_zero() {
+    let dir = ScratchDir::new("cli-create-named");
+    create_cmd::create(
+        dir.path(),
+        &test_phrase(),
+        keystore_harness::TEST_PASSWORD_STR,
+        keystore_harness::TEST_SALT,
+        keystore_harness::TEST_NONCE_SEED,
+        Some("cold storage"),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let ks = reopen("cli create named readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let phrase_master = mochimo_crypto::mnemonic::master_seed_from_phrase(&test_phrase(), "")
+        .unwrap_or_else(|e| panic!("{e}"));
+    let tag0 = mochimo_crypto::derive::derive_account_tag(&phrase_master, 0);
+    assert_eq!(
+        ks.display_name(&tag0).unwrap_or_else(|e| panic!("{e}")),
+        Some("cold storage".to_owned()),
+        "the name did not survive the reopen"
+    );
+}
+
+/// `create --name` with a name the rules refuse is refused before a phrase
+/// is generated or shown, so nothing is wasted.
+#[test]
+fn create_refuses_a_rule_breaking_name_before_the_phrase() {
+    let dir = ScratchDir::new("cli-create-bad-name");
+    let taken = std::cell::RefCell::new(false);
+    let shown: Rc<RefCell<Vec<String>>> = Default::default();
+    let shown2 = shown.clone();
+    let r = create_cmd::orchestrate(
+        dir.path(),
+        false,
+        Some("bad\tname"),
+        || {
+            *taken.borrow_mut() = true;
+            Ok(zeroize::Zeroizing::new(test_create_entropy()))
+        },
+        || Ok(Recorder::new(shown2, vec![])),
+    );
+    assert_eq!(r.code, Code::Refused, "the control byte was not refused:\n{}", r.text);
+    assert_says(&r, "control byte", "the control byte");
+    assert!(!*taken.borrow(), "the entropy was drawn for a refused create");
+    assert!(shown.borrow().is_empty(), "a phrase was shown for a refused create");
+    assert!(!dir.path().exists(), "a refused create left a store behind");
+}
+
+// ---------------------------------------------------------------------------
+// the wallet's mutable store access: metadata management from a wallet
+// ---------------------------------------------------------------------------
+
+/// `Wallet::store_mut` reaches the metadata accessors, and a name written
+/// through it is an ordinary commit that survives a reopen. The reservation
+/// methods are reachable too, which is why the CLI is forbidden from this
+/// route and library consumers are not.
+#[test]
+fn the_wallets_mutable_store_manages_metadata() {
+    let (dir, ks) = store("wallet-store-mut");
+    let m = master();
+    let mut w = Wallet::open(ks, MeshClient::new(Chain::new(&[])), Some(&m)).unwrap_or_else(|e| panic!("{e}"));
+    let _durable = w
+        .store_mut()
+        .set_display_name(&TAG, b"held in a wallet")
+        .unwrap_or_else(|e| panic!("the metadata edit through the wallet was refused: {e}"));
+    assert_eq!(
+        w.store().display_name(&TAG).unwrap_or_else(|e| panic!("{e}")),
+        Some("held in a wallet".to_owned()),
+        "the name set through store_mut is not the one the store answers for"
+    );
+    let _durable = w.store_mut().clear_display_name(&TAG).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        w.store().display_name(&TAG).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "the clear through store_mut did not take"
+    );
+    drop(w);
+    let ks = reopen("wallet store mut readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.display_name(&TAG).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "the cleared name came back from disk"
+    );
 }

@@ -518,10 +518,29 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
         &self.accounts
     }
 
-    /// Read-only view of the store. There is no `&mut` counterpart, because
-    /// it would allow `persist_advance` outside the reconciliation gate.
+    /// Read-only view of the store.
+    ///
+    /// The mutable counterpart is [`Wallet::store_mut`], added for metadata
+    /// management; it reaches the reservation methods too, so a caller that
+    /// takes it owns the judgment the reconciliation gate made.
     pub fn store(&self) -> &Keystore<M> {
         &self.store
+    }
+
+    /// Mutable access to the keystore, so metadata is managed without
+    /// disassembling the wallet: display names, and the custom keys the next
+    /// format feature adds, are edited here.
+    ///
+    /// It also reaches everything else a `&mut Keystore` reaches. The
+    /// reservation methods (`persist_advance`, `persist_advance_to`,
+    /// `persist_rollback_to`) refuse on their own terms -- an open
+    /// reservation, a target behind or at the live index -- but the
+    /// reconciliation gate the wallet's own methods call first is NOT here:
+    /// a caller holding this borrow decides for itself whether an account
+    /// that diverged at open should move. That is the price of the access,
+    /// and why the CLI never takes it (the containment scan forbids it).
+    pub fn store_mut(&mut self) -> &mut Keystore<M> {
+        &mut self.store
     }
 
     /// The chain client.

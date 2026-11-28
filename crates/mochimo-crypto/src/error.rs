@@ -114,6 +114,14 @@ pub enum Error {
     },
     /// No account under that tag.
     NoSuchAccount,
+    /// A display name the registry's rules refuse, whether it arrived as an
+    /// argument to the typed accessor or sits under key 1 in a store
+    /// someone else sealed. `why` names the rule the name broke. The
+    /// display-name length refusals are `Range`, because the registry
+    /// declares the cap; this variant carries every other refusal.
+    InvalidDisplayName {
+        why: &'static str,
+    },
     /// The keystore directory is group- or other-writable.
     UnsafePermissions {
         mode: u32,
@@ -517,20 +525,19 @@ impl fmt::Display for Error {
                 if version_arm && got > supported {
                     write!(
                         f,
-                        "keystore snapshot is format version {got}; this build reads versions {} \
+                        "keystore snapshot is format version {got}; this build reads versions 3, 4 \
                          and {supported} and writes version {supported}. A version this build does \
                          not read is not damage: a NEWER build of this wallet wrote this store. Open \
                          it with a build at least that new, and do not rewrite it or re-add its \
                          accounts elsewhere -- a reservation open in it can be re-signed only from \
-                         it.",
-                        crate::keystore::format::V3_VERSION
+                         it."
                     )?;
                 } else if version_arm {
                     write!(
                         f,
                         "keystore snapshot is format version {got}; this build reads version \
-                         {supported} (and reads a version-3 store, re-sealing it as version \
-                         {supported} on its first write). A version this \
+                         {supported} (and reads a version-3 or version-4 store, re-sealing it as \
+                         version {supported} on its first write). A version this \
                          build does not read is not damage: an older store is migrated by \
                          re-adding its accounts into a FRESH directory (from the master seed, and \
                          from each imported account's root and first address), never by rewriting \
@@ -613,6 +620,13 @@ impl fmt::Display for Error {
                  created"
             ),
             Error::NoSuchAccount => f.write_str("keystore: no account under that tag"),
+            Error::InvalidDisplayName { why } => write!(
+                f,
+                "the display name is refused: {why}. A display name is UTF-8 text of 1 to 128 \
+                 bytes, with no NUL and no control byte, compared exactly as written (no \
+                 trimming); it is stored encrypted with the records and an account with no name \
+                 is identified by its tag alone"
+            ),
             Error::UnsafePermissions { mode } => write!(
                 f,
                 "keystore directory mode {mode:o} is group- or other-writable; refusing to \

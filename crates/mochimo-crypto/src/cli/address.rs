@@ -35,19 +35,21 @@ use crate::{Error, Result};
 
 /// One account as the store records it.
 ///
-/// Every field is a public identifier or a position, so deriving `Debug` and
-/// the comparisons exposes no key material.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Every field is a public identifier, a position or a display name, so
+/// deriving `Debug` and the comparisons exposes no key material.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
     pub tag: Tag,
     pub kind: crate::account::AccountKind,
     pub index: crate::account::WotsIndex,
+    /// The account's display name, when it has one.
+    pub name: Option<String>,
 }
 
 /// Every account the store holds, in the store's own order.
 ///
-/// Reads records only: computes no address, needs no [`KeyAccess`], and
-/// makes no node call.
+/// Reads records and the meta section only: computes no address, needs no
+/// [`KeyAccess`], and makes no node call.
 pub fn accounts_in<M: Medium>(store: &Keystore<M>) -> Result<Vec<Held>> {
     let mut out = Vec::new();
     for tag in store.tags()? {
@@ -56,6 +58,7 @@ pub fn accounts_in<M: Medium>(store: &Keystore<M>) -> Result<Vec<Held>> {
                 tag: v.tag,
                 kind: v.kind,
                 index: v.wots_index,
+                name: v.name,
             });
         }
     }

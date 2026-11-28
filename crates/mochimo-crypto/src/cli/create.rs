@@ -80,14 +80,16 @@ pub struct Created {
     pub tag: crate::addr::Tag,
 }
 
-/// Make the store from a phrase, derive account 0 and write it.
+/// Make the store from a phrase, derive account 0 and write it, naming it
+/// when `name` is given.
 ///
 /// This is the write, and it is the last step of `create`: the phrase has
 /// already been generated, shown and confirmed, or was typed by the operator.
 /// [`Keystore::create`] refuses an existing store (`Error::Exists`), unsafe
 /// directory permissions and a held lock. [`crate::keystore::occupied`],
 /// asked by [`orchestrate`] before the password prompt, is the early copy of
-/// the existence check.
+/// the existence check. The name, when given, is an ordinary commit after
+/// the account's, and [`orchestrate`] has already refused an invalid one.
 ///
 /// The password floor ([`MIN_PASSWORD_LEN`]) is checked here, before the
 /// directory is made, so every caller is held to it; the prompt's check in
@@ -97,7 +99,8 @@ pub struct Created {
 ///
 /// # Errors
 ///
-/// `Error::PasswordTooShort` below the floor, a phrase parse error, or any
+/// `Error::PasswordTooShort` below the floor, a phrase parse error, the
+/// display-name refusals for a name the registry's rules refuse, or any
 /// refusal from the keystore.
 pub fn create(
     dir: &Path,
@@ -105,6 +108,7 @@ pub fn create(
     password: &str,
     salt: [u8; crate::keystore::SALT_LEN],
     nonce_seed: [u8; crate::keystore::NONCE_SEED_LEN],
+    name: Option<&str>,
 ) -> Result<Created> {
     if let Some(chars) = short_password_chars(password) {
         return Err(Error::PasswordTooShort {
@@ -134,6 +138,9 @@ pub fn create(
     let account = Account::derive(&master, 0);
     let tag = account.tag();
     ks.add(account)?;
+    if let Some(name) = name {
+        let _durable = ks.set_display_name(&tag, name.as_bytes())?;
+    }
     Ok(Created { tag })
 }
 
@@ -279,6 +286,7 @@ pub trait Terminal: Sized {
 pub fn orchestrate<T: Terminal>(
     dir: &Path,
     from_phrase: bool,
+    name: Option<&str>,
     entropy: impl FnOnce() -> core::result::Result<Zeroizing<CreateEntropy>, String>,
     acquire: impl FnOnce() -> core::result::Result<T, String>,
 ) -> Report {
@@ -286,6 +294,17 @@ pub fn orchestrate<T: Terminal>(
         text,
         code: Code::Refused,
     };
+
+    // Refuse a name the registry's rules refuse before anything is asked or
+    // shown, for the same reason the occupied check comes first: no phrase
+    // is wasted on a refusal.
+    if let Some(name) = name {
+        if let Err(e) = crate::cli::names::check_name(name) {
+            return refused(nothing_was_created(format!(
+                "{e}. Nothing was shown and nothing was created."
+            )));
+        }
+    }
 
     // First: nothing below runs without somewhere to confirm.
     let mut term = match acquire() {
@@ -330,7 +349,7 @@ pub fn orchestrate<T: Terminal>(
             Ok(e) => e,
             Err(e) => return refused(nothing_was_created(e)),
         };
-        return match create(dir, &words, &password, e.salt, e.nonce_seed) {
+        return match create(dir, &words, &password, e.salt, e.nonce_seed, name) {
             Ok(c) => match super::destination(&c.tag) {
                 Ok(dest) => Report {
                     text: created_text(dir, &dest, None),
@@ -395,6 +414,7 @@ pub fn orchestrate<T: Terminal>(
         &password,
         entropy.salt,
         entropy.nonce_seed,
+        name,
     ) {
         Ok(c) => c,
         Err(e) => return refused(nothing_was_created(e)),

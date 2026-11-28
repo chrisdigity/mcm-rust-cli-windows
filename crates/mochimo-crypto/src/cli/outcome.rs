@@ -228,6 +228,11 @@ pub enum Outcome {
     Balance {
         accounts: Vec<AccountLine>,
         awaiting: Vec<AwaitingBalance>,
+        /// The display names the store holds, by tag: an account's name, to
+        /// show on its row. Both row kinds read it. A newtype, because a
+        /// decision carries no `String`
+        /// (`the_decision_layer_carries_no_prose`).
+        names: super::names::Names,
     },
     /// Every account the store holds, from records alone.
     Accounts { held: Vec<Held> },
@@ -247,6 +252,11 @@ pub enum Outcome {
     // ---- the store, written ---------------------------------------------
     /// `add` stored an account before it is funded.
     Added(super::add::Added),
+    /// `rename` set or cleared an account's display name.
+    Renamed {
+        renamed: super::names::Renamed,
+        upgraded: Upgraded,
+    },
     /// `restore` found the index on the chain.
     Restored {
         account: u32,
@@ -409,6 +419,9 @@ pub enum Outcome {
     /// The same state reached through `address`, which also names the two
     /// verbs that would put the account in the store.
     NoAccountToAddress { tag: Tag },
+    /// The same state reached through `rename`, which names the store's
+    /// accounts and the tag it was given.
+    NoAccountToRename { tag: Tag },
     /// A derivation was asked of a store whose accounts are all imported.
     NoMasterSeed,
     /// `address --account N` for an account the store already holds: the

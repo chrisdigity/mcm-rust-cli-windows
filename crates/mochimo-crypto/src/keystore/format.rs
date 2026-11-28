@@ -8,11 +8,11 @@
 //!
 //! ```text
 //! PLAINTEXT HEADER, 51 bytes, all of it the AEAD's associated data (AAD):
-//!   magic[8] = "MCMKSTOR" | version u16 = 4 | kdf_id u8 = 1 (Argon2id v1.3)
+//!   magic[8] = "MCMKSTOR" | version u16 = 5 | kdf_id u8 = 1 (Argon2id v1.3)
 //!   | m_cost_kib u32 | t_cost u32 | p_cost u32 | salt[16] | nonce[12]
 //!
-//! CIPHERTEXT, 45 + 195*count bytes (ChaCha20 is a stream cipher, so the
-//! ciphertext is as long as the plaintext):
+//! CIPHERTEXT, 45 + 195*count bytes plus the meta section (ChaCha20 is a
+//! stream cipher, so the ciphertext is as long as the plaintext):
 //!   generation u64 | count u32 | master_present u8 | master[32]
 //!     (zero when master_present == 0)
 //!   records[count], sorted by tag ascending, no duplicates, 195 bytes each
@@ -32,6 +32,15 @@
 //!       (every field after wots_index is zero when pending == 0; the two
 //!        u64 are zero when figures == 0; spent_index + 1 == wots_index
 //!        when pending != 0)
+//!   meta section, version 5 only, omitted when empty: a metadata-free
+//!   version-5 body is 45 + 195*count bytes, exactly a version-4 body.
+//!     meta_count u16
+//!     repeated meta_count times, sorted by tag ascending:
+//!       tag[20] | entry_count u16
+//!       repeated entry_count times, sorted by key ascending:
+//!         key u16 | value_len u16 | value[value_len]
+//!     A tag here with no record above it is orphaned metadata; it is
+//!     preserved verbatim on every rewrite.
 //!
 //! AEAD TAG, 16 bytes: Poly1305 over the ciphertext with the header as AAD.
 //! (Not a record's `tag[20]`, which is an account identifier.)
@@ -64,13 +73,19 @@
 //!
 //! # Versions
 //!
-//! * **Version 4** is written and read.
-//! * **Version 3** is read, with 178-byte records and reservation figures
-//!   declared absent (`figures: None`); nothing else is reinterpreted. `open`
-//!   never rewrites the file; the next `commit` seals version 4 under the
-//!   next generation, so the nonce is fresh, and `Keystore::upgraded_from`
+//! * **Version 5** is written and read. It adds the meta section and
+//!   nothing else: records, the header and every check of version 4 are
+//!   unchanged, so a version-4 record upgrades byte-identically.
+//! * **Version 4** is read, as written before version 5. It has no meta
+//!   section; its body is exactly `45 + 195*count` bytes. `open` never
+//!   rewrites the file; the next `commit` seals version 5 under the next
+//!   generation, so the nonce is fresh, and `Keystore::upgraded_from`
 //!   reports the upgrade. Older builds then refuse the file as a newer
 //!   version.
+//! * **Version 3** is read, with 178-byte records and reservation figures
+//!   declared absent (`figures: None`); nothing else is reinterpreted. Its
+//!   next commit crosses both versions at once, 3 -> 5, reported the same
+//!   way.
 //! * **Versions 1 and 2** are refused with `UnsupportedVersion`, not
 //!   upgraded. A v1 file lacks the first-key components and stream identity
 //!   an upgrade would need; a v2 file lacks the master seed, which only the
@@ -78,6 +93,26 @@
 //!   fresh directory.
 //!
 //! An unknown KDF id is also `UnsupportedVersion`, not `Corrupt`.
+//!
+//! # The meta key registry
+//!
+//! A meta entry's `key u16` is either a standard id, `0x0001..=0xFEFF`,
+//! governed by the registry below, or, from the next format feature, a
+//! custom string key in `0xFF00..=0xFFFF`. The registry is documented in
+//! `docs/specification.md` and mirrored here; an id is claimed by a PR that
+//! updates both, and review is the collision guard. Founding rule:
+//! behavior-gating state lives in the record, presentation state lives in
+//! meta. Keys never bump the format version; entry frame shapes, record
+//! geometry and header changes do.
+//!
+//! | key | assigned to | value |
+//! | --- | --- | --- |
+//! | 1 | display name | strict UTF-8, no NUL, no C0/C1 control byte, no
+//!   trimming, 1..=128 bytes, empty refused; the cap is this registry's |
+//!
+//! An id this build does not know is preserved verbatim on every rewrite
+//! and readable by any caller; standard keys are written only through their
+//! typed accessors, so their validation cannot be bypassed.
 //!
 //! A reservation's signed transaction is not stored: WOTS+ signing is
 //! deterministic, so it can be rebuilt from the store, the key and the wire
@@ -120,9 +155,13 @@ use crate::secret::Secret;
 
 pub(crate) const MAGIC: [u8; 8] = *b"MCMKSTOR";
 /// The version this build writes, and the newest it reads. It also reads
-/// [`V3_VERSION`].
-pub(crate) const VERSION: u16 = 4;
-/// The one older version this build reads. A version-3 image uses the same
+/// [`V3_VERSION`] and [`V4_VERSION`].
+pub(crate) const VERSION: u16 = 5;
+/// The version this build reads but no longer writes: the record geometry
+/// of [`VERSION`] without the meta section. The store's next commit, never
+/// `open`, re-seals it as [`VERSION`].
+pub(crate) const V4_VERSION: u16 = 4;
+/// The oldest version this build reads. A version-3 image uses the same
 /// key derivation, AEAD and header offsets, with 178-byte records and no
 /// reservation figures. The store's next commit, never `open`, re-seals it
 /// as [`VERSION`].
@@ -173,6 +212,21 @@ const KIND_IMPORTED: u8 = 1;
 /// a function of the seed alone. A build that predates this kind refuses the
 /// record as `kind`.
 const KIND_SDK: u8 = 2;
+
+/// The registry id of the display name: the only standard key so far. See
+/// "The meta key registry" in this module's doc comment.
+pub(crate) const META_KEY_DISPLAY_NAME: u16 = 1;
+/// The display name's cap, declared by the registry. The typed accessor
+/// enforces it; the parser never reads a value's meaning.
+pub(crate) const DISPLAY_NAME_MAX_BYTES: usize = 128;
+
+/// The meta state, keyed by tag: per account, the entries keyed by standard
+/// id. Includes tags with no record (orphaned metadata), which are preserved
+/// verbatim on every rewrite. Key [`META_KEY_DISPLAY_NAME`] is written only
+/// through the keystore's typed accessor; every other id is preserved as
+/// parsed. An account with no entries holds no map entry, so an account with
+/// no name is omitted from the encoded section.
+pub(crate) type Meta = BTreeMap<Tag, BTreeMap<u16, Vec<u8>>>;
 
 /// The two figures of a reserved spend stored beside its digest (version 4
 /// and later). Not secret. Both are the plan's inputs to `SpendPlan::new`:
@@ -227,12 +281,15 @@ pub(crate) struct RecordRef<'a> {
     pub(crate) settled: Option<Pending>,
 }
 
-/// The parsed state: generation and the sorted slots.
+/// The parsed state: generation, the sorted slots and the meta section.
 pub(crate) struct Parsed {
     pub(crate) generation: u64,
     pub(crate) slots: BTreeMap<Tag, Slot>,
     /// The master seed, when the store holds one.
     pub(crate) master: Option<Secret<SEED_LEN>>,
+    /// Every meta entry the image carried, orphaned tags included. Empty for
+    /// version 3 and 4 images, which have no meta section.
+    pub(crate) meta: Meta,
 }
 
 /// The exact image length for `count` records, or `None` on overflow.
@@ -240,6 +297,23 @@ pub(crate) fn image_len(count: usize) -> Option<usize> {
     body_len(count)?
         .checked_add(HEADER_LEN)?
         .checked_add(TRAILER_LEN)
+}
+
+/// The encoded length of the meta section: zero when empty, because the
+/// section is omitted rather than written with a zero count, else the count
+/// plus each account's frame.
+pub(crate) fn meta_len(meta: &Meta) -> usize {
+    if meta.is_empty() {
+        return 0;
+    }
+    let mut len = 2; // meta_count u16
+    for entries in meta.values() {
+        len += ADDR_TAG_LEN + 2; // tag + entry_count u16
+        for value in entries.values() {
+            len += 2 + 2 + value.len(); // key u16 + value_len u16 + value
+        }
+    }
+    len
 }
 
 /// The plaintext (and so ciphertext) body length for `count` records at
@@ -263,21 +337,25 @@ pub(crate) fn body_len_at(version: u16, count: usize) -> Option<usize> {
     count.checked_mul(record_len_at(version))?.checked_add(BODY_HEADER_LEN)
 }
 
-/// Encode a sorted, duplicate-free record list into a canonical image.
+/// Encode a sorted, duplicate-free record list and the meta section into a
+/// canonical image.
 ///
 /// The image lives in a `Zeroizing` buffer allocated at exact capacity, so
 /// it never reallocates and leaves no unzeroed copy behind. The caller
-/// builds from a `BTreeMap`, so order and uniqueness hold; they are checked
-/// anyway, because a wrong image is a corrupt store.
+/// builds both from `BTreeMap`s, so order and uniqueness hold; they are
+/// checked anyway, because a wrong image is a corrupt store.
 ///
 /// # Errors
 ///
 /// `Range` when there are more than [`MAX_ACCOUNTS`] records; `Corrupt` when
 /// records are out of order, a record holds both an open and a settled
-/// reservation, or a reservation's `spent_index + 1 != wots_index`; and any
-/// error from the KDF parameter check or the AEAD.
+/// reservation, or a reservation's `spent_index + 1 != wots_index`; `Range`
+/// for a meta key of 0 or a value that does not fit its `u16` length; and
+/// any error from the KDF parameter check or the AEAD.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode(
     records: &[RecordRef<'_>],
+    meta: &Meta,
     generation: u64,
     master: Option<&Secret<SEED_LEN>>,
     kdf: Kdf,
@@ -299,10 +377,25 @@ pub(crate) fn encode(
         max: u64::from(u32::MAX),
         got: records.len() as u64,
     })?;
-    let len = image_len(records.len()).ok_or(Error::Corrupt {
-        what: "image length overflow",
-        offset: 0,
-    })?;
+    let meta_len = meta_len(meta);
+    if meta.len() > u16::MAX as usize {
+        return Err(Error::Range {
+            what: "meta section account count",
+            min: 0,
+            max: u16::MAX as u64,
+            got: meta.len() as u64,
+        });
+    }
+    let len = image_len(records.len())
+        .ok_or(Error::Corrupt {
+            what: "image length overflow",
+            offset: 0,
+        })?
+        .checked_add(meta_len)
+        .ok_or(Error::Corrupt {
+            what: "image length overflow",
+            offset: 0,
+        })?;
     let kdf = kdf.checked()?;
     // The plaintext header, which is also the AAD.
     let mut image: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(len));
@@ -436,6 +529,46 @@ pub(crate) fn encode(
             }
         }
     }
+    // The meta section, after the records and inside the ciphertext, so
+    // names and custom data are encrypted and authenticated exactly like
+    // records. Omitted when empty, so a metadata-free body is a version-4
+    // body.
+    if !meta.is_empty() {
+        image.extend_from_slice(&(meta.len() as u16).to_le_bytes());
+        for (tag, entries) in meta {
+            let meta_offset = image.len();
+            if entries.len() > u16::MAX as usize {
+                return Err(Error::Range {
+                    what: "meta entry count",
+                    min: 0,
+                    max: u16::MAX as u64,
+                    got: entries.len() as u64,
+                });
+            }
+            image.extend_from_slice(tag);
+            image.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (key, value) in entries {
+                // Key 0 is invalid by the registry's own definition; the map
+                // is built by parse or by typed accessors, so a zero here is
+                // a writer bug, not hostile input.
+                if *key == 0 {
+                    return Err(Error::Corrupt {
+                        what: "meta key is 0",
+                        offset: meta_offset,
+                    });
+                }
+                let len = u16::try_from(value.len()).map_err(|_| Error::Range {
+                    what: "meta value length",
+                    min: 0,
+                    max: u16::MAX as u64,
+                    got: value.len() as u64,
+                })?;
+                image.extend_from_slice(&key.to_le_bytes());
+                image.extend_from_slice(&len.to_le_bytes());
+                image.extend_from_slice(value);
+            }
+        }
+    }
     // Seal the body in place, with the header as AAD, and append the tag.
     let (header, body) = image.split_at_mut(HEADER_LEN);
     let aad: Vec<u8> = header.to_vec();
@@ -478,6 +611,21 @@ impl<'a> Cursor<'a> {
                 offset: self.offset,
             }),
         }
+    }
+
+    /// A run of `len` bytes, `len` bounded by the caller's own field. Fails
+    /// closed like [`Cursor::take`] when the body cannot supply it.
+    fn take_slice(&mut self, len: usize, what: &'static str) -> Result<&'a [u8]> {
+        if self.rest.len() < len {
+            return Err(Error::Corrupt {
+                what,
+                offset: self.offset,
+            });
+        }
+        let (head, tail) = self.rest.split_at(len);
+        self.rest = tail;
+        self.offset += len;
+        Ok(head)
     }
 }
 
@@ -550,8 +698,8 @@ pub(crate) struct Header {
 /// value before trusting it.
 ///
 /// Checks the length, then the magic, then the version, then the rest.
-/// [`VERSION`] and [`V3_VERSION`] are accepted; their headers share one
-/// layout.
+/// [`VERSION`], [`V4_VERSION`] and [`V3_VERSION`] are accepted; their
+/// headers share one layout.
 ///
 /// # Errors
 ///
@@ -586,7 +734,7 @@ pub(crate) fn read_header(image: &[u8]) -> Result<Framed<'_>> {
         });
     }
     let version = u16::from_le_bytes(*c.take::<2>("version")?);
-    if version != VERSION && version != V3_VERSION {
+    if version != VERSION && version != V4_VERSION && version != V3_VERSION {
         return Err(Error::UnsupportedVersion {
             got: version,
             supported: VERSION,
@@ -690,12 +838,23 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
         });
     }
     // A version-3 body is `45 + 178 * count`, a version-4 body
-    // `45 + 195 * count`.
+    // `45 + 195 * count`, and a version-5 body that plus the meta section,
+    // whose exact consumption is pinned after the records are read. The
+    // older two keep their exact check; version 5 checks only the records
+    // part here, because the meta section's length is known only once it is
+    // parsed.
     let expected = body_len_at(f.version, count).ok_or(Error::Corrupt {
         what: "image length overflow",
         offset: c.offset,
     })?;
-    if body.len() != expected {
+    if f.version == VERSION {
+        if body.len() < expected {
+            return Err(Error::Corrupt {
+                what: "image length disagrees with count",
+                offset: c.offset,
+            });
+        }
+    } else if body.len() != expected {
         return Err(Error::Corrupt {
             what: "image length disagrees with count",
             offset: c.offset,
@@ -873,8 +1032,22 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
             },
         );
     }
+    // Version 5: the meta section follows the records and must consume the
+    // body exactly. A version-3 or version-4 body ends at the last record.
+    let meta = if f.version == VERSION {
+        let meta = parse_meta(&mut c)?;
+        if !c.rest.is_empty() {
+            return Err(Error::Corrupt {
+                what: "meta section does not consume the body exactly",
+                offset: c.offset,
+            });
+        }
+        meta
+    } else {
+        Meta::new()
+    };
     if !c.rest.is_empty() {
-        // Unreachable given the length check above; kept as a backstop.
+        // Unreachable given the length checks above; kept as a backstop.
         return Err(Error::Corrupt {
             what: "trailing bytes",
             offset: c.offset,
@@ -884,7 +1057,45 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
         generation,
         slots,
         master,
+        meta,
     })
+}
+
+/// Parses the meta section from the cursor: a count of accounts with
+/// metadata, then per account the tag, an entry count, and entries of
+/// `key u16 | value_len u16 | value[value_len]`. The section is absent when
+/// the body ends at the last record. An empty rest therefore means an empty
+/// map, not a refusal.
+///
+/// Runs on authenticated bytes, so every refusal names a writer bug. The
+/// entries go into `BTreeMap`s, so last-wins resolves duplicate keys and
+/// duplicate tags, and the map rebuilds canonical order on the next rewrite,
+/// whatever order the section came in. Key 0 is refused: the registry
+/// defines it invalid, and the encoder refuses it too.
+fn parse_meta(c: &mut Cursor<'_>) -> Result<Meta> {
+    let mut meta = Meta::new();
+    if c.rest.is_empty() {
+        return Ok(meta);
+    }
+    let count = u16::from_le_bytes(*c.take::<2>("meta section account count")?);
+    for _ in 0..count {
+        let tag: Tag = *c.take::<ADDR_TAG_LEN>("meta section tag")?;
+        let entry_count = u16::from_le_bytes(*c.take::<2>("meta section entry count")?);
+        let entries = meta.entry(tag).or_default();
+        for _ in 0..entry_count {
+            let key = u16::from_le_bytes(*c.take::<2>("meta section key")?);
+            if key == 0 {
+                return Err(Error::Corrupt {
+                    what: "meta key is 0",
+                    offset: c.offset,
+                });
+            }
+            let len = u16::from_le_bytes(*c.take::<2>("meta section value length")?);
+            let value = c.take_slice(len as usize, "meta section value")?;
+            entries.insert(key, value.to_vec());
+        }
+    }
+    Ok(meta)
 }
 
 impl fmt::Debug for Parsed {
@@ -1004,7 +1215,7 @@ mod tests {
     fn expected_header(nonce: &[u8; crypt::NONCE_LEN]) -> Vec<u8> {
         let mut h: Vec<u8> = Vec::new();
         h.extend_from_slice(b"MCMKSTOR");
-        h.extend_from_slice(&4u16.to_le_bytes());
+        h.extend_from_slice(&5u16.to_le_bytes());
         h.push(1); // kdf id: Argon2id v0x13
         h.extend_from_slice(&65536u32.to_le_bytes());
         h.extend_from_slice(&3u32.to_le_bytes());
@@ -1110,9 +1321,19 @@ mod tests {
     /// `m_cost = 8` and expects `WrongPassword`; with `CHEAP_FOR_TESTS`
     /// (`m_cost_kib` 8) that write would change nothing.
     fn seal_at(records: &[RecordRef<'_>], generation: u64) -> Zeroizing<Vec<u8>> {
+        seal_at_with(records, &Meta::new(), generation)
+    }
+
+    /// [`seal_at`] with a meta section.
+    fn seal_at_with(
+        records: &[RecordRef<'_>],
+        meta: &Meta,
+        generation: u64,
+    ) -> Zeroizing<Vec<u8>> {
         let nonce = KAT_NONCE;
         encode(
             records,
+            meta,
             generation,
             None,
             Kdf::RECOMMENDED,
@@ -1729,9 +1950,23 @@ mod tests {
     const V3_RESERVED_SNAPSHOT: &[u8; 290] =
         include_bytes!("../../testdata/keystore_v3_reserved_snapshot.bin");
 
+    /// A version-5 slot image with no meta section, written by this crate's
+    /// own API at `Kdf::CHEAP_FOR_TESTS` under the harness's fixed entropy
+    /// (`testdata/README.md`): `Keystore::create`, `adopt_master`
+    /// (`F-address-widths`' master, `00..1f`),
+    /// `add(Account::derive(master, 0))`. 307 bytes:
+    /// `51 + (45 + 195) + 16`, a version-4 body's exact length, generation 2.
+    const V5_SNAPSHOT: &[u8; 307] = include_bytes!("../../testdata/keystore_v5_snapshot.bin");
+
+    /// [`V5_SNAPSHOT`] one commit later, with the display name "café" set
+    /// through the typed accessor. 340 bytes: the bare store plus its
+    /// 33-byte meta section, generation 3.
+    const V5_NAMED_SNAPSHOT: &[u8; 340] =
+        include_bytes!("../../testdata/keystore_v5_named_snapshot.bin");
+
     /// The key the captured v3 reservation was sealed under: the test
     /// harness's password and salt at `CHEAP_FOR_TESTS`. Derived once and
-    /// cached.
+    /// cached. The version-5 captures are sealed under it too.
     fn captured_key() -> &'static Zeroizing<[u8; crypt::KEY_LEN]> {
         use std::sync::OnceLock;
         static KEY: OnceLock<Zeroizing<[u8; crypt::KEY_LEN]>> = OnceLock::new();
@@ -1739,6 +1974,17 @@ mod tests {
             crypt::derive_key(b"harness-password-not-for-real-use", &TEST_SALT, Kdf::CHEAP_FOR_TESTS)
                 .expect("derive the captured file's key")
         })
+    }
+
+    /// The decrypted body of a captured image, for asserting plaintext bytes
+    /// the ciphertext does not show. `Zeroizing` end to end: the body holds
+    /// key material.
+    fn decrypted_body(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Zeroizing<Vec<u8>> {
+        let f = read_header(image).expect("header");
+        let aad = f.aad.to_vec();
+        let mut plain: Zeroizing<Vec<u8>> = Zeroizing::new(f.ciphertext.to_vec());
+        crypt::open(key, &f.header.nonce, &aad, &mut plain, f.tag).expect("decrypt a capture");
+        plain
     }
 
     /// A version this build does not read is reported as
@@ -2295,7 +2541,7 @@ mod tests {
                     pending,
                     settled,
                 }];
-                let err = encode(&bad, 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
+                let err = encode(&bad, &Meta::new(), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
                 assert!(
                     matches!(
                         err,
@@ -2359,7 +2605,7 @@ mod tests {
                 settled,
             }]
         };
-        let err = encode(&record(Some(block), Some(block)), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
+        let err = encode(&record(Some(block), Some(block)), &Meta::new(), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
         assert!(
             matches!(
                 err,
@@ -2374,12 +2620,239 @@ mod tests {
         );
         // Controls: either half alone seals and reads back.
         for (what, pending, settled) in [("open", Some(block), None), ("settled", None, Some(block))] {
-            let image = encode(&record(pending, settled), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE)
+            let image = encode(&record(pending, settled), &Meta::new(), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE)
                 .unwrap_or_else(|e| panic!("the {what} half alone did not seal: {e}"));
             let parsed = parse_with_key(&image, test_key()).unwrap_or_else(|e| panic!("the {what} half alone did not parse: {e}"));
             let slot = parsed.slots.get(tag).expect("in the parsed state");
             assert_eq!((slot.pending, slot.settled), (pending, settled), "the {what} half did not round-trip");
         }
         println!("  encode: both blocks in one record refused before sealing; each half alone round-trips");
+    }
+
+    /// The meta section rides inside the ciphertext, after the records, and
+    /// is omitted when empty; an orphan tag is preserved verbatim.
+    ///
+    /// * A metadata-free image is 502 bytes, the two-account version-4
+    ///   length, and parses with an empty meta map.
+    /// * An image with a display name on one record and two entries on a tag
+    ///   that matches no record is exactly that much longer, and every entry
+    ///   comes back: the name, the ghost name, and the unassigned id, whose
+    ///   bytes a newer build could have written and this one has no opinion
+    ///   on.
+    ///
+    /// Not under Miri: the WOTS+ key generations are too slow under the
+    /// interpreter.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_meta_section_round_trips_and_an_orphan_tag_is_preserved() {
+        let accts = two_accounts();
+        let orphan_tag = [0xEEu8; ADDR_TAG_LEN];
+        let mut meta: Meta = Meta::new();
+        meta.insert(IMPORTED_TAG, [(META_KEY_DISPLAY_NAME, b"alpha".to_vec())].into());
+        meta.insert(
+            orphan_tag,
+            [
+                (META_KEY_DISPLAY_NAME, b"ghost".to_vec()),
+                // An id this registry has not assigned: preserved, never
+                // validated, never dropped.
+                (0x00FF, vec![7u8, 8, 9]),
+            ]
+            .into(),
+        );
+        let image = seal_at_with(&refs(&accts), &meta, 7);
+        assert_eq!(
+            image.len(),
+            HEADER_LEN + BODY_HEADER_LEN + 2 * RECORD_LEN + TRAILER_LEN + 2 + 2 * (ADDR_TAG_LEN + 2) + 2 + 2 + 5 + 2 + 2 + 5 + 2 + 2 + 3,
+            "51 header + (45 + 2*195) records + 16 tag + the meta section: count, two account \
+             frames, the name entry (key, length, 5 bytes) twice and the orphan's third entry"
+        );
+        let parsed = parse_with_key(&image, test_key()).expect("parse");
+        assert_eq!(parsed.generation, 7);
+        assert_eq!(parsed.slots.len(), 2, "records and meta are separate; the records are unchanged");
+        let named = parsed.meta.get(&IMPORTED_TAG).expect("the named account's entries");
+        assert_eq!(
+            named.get(&META_KEY_DISPLAY_NAME).map(Vec::as_slice),
+            Some(b"alpha".as_slice()),
+            "the display name did not round-trip byte for byte"
+        );
+        assert_eq!(parsed.meta.get(&DERIVED_TAG), None, "an account with no entries holds none");
+        let orphan = parsed.meta.get(&orphan_tag).expect("the orphaned tag's entries");
+        assert_eq!(
+            orphan.get(&META_KEY_DISPLAY_NAME).map(Vec::as_slice),
+            Some(b"ghost".as_slice()),
+            "an orphaned tag's name did not survive the parse"
+        );
+        assert_eq!(
+            orphan.get(&0x00FF).map(Vec::as_slice),
+            Some([7u8, 8, 9].as_slice()),
+            "an unassigned standard id's value did not survive the parse verbatim"
+        );
+
+        // The metadata-free control: version 4's exact length, no entries.
+        let bare = seal_at(&refs(&accts), 7);
+        assert_eq!(
+            bare.len(),
+            HEADER_LEN + BODY_HEADER_LEN + 2 * RECORD_LEN + TRAILER_LEN,
+            "a metadata-free version-5 body must be a version-4 body"
+        );
+        let parsed = parse_with_key(&bare, test_key()).expect("parse the metadata-free control");
+        assert!(
+            parsed.meta.is_empty(),
+            "a metadata-free image parsed with meta entries"
+        );
+        println!(
+            "  meta section: 502 bytes for two accounts with none, plus {} with one name, an \
+             orphaned tag and an unassigned id, all preserved through the parse",
+            image.len() - 502
+        );
+    }
+
+    /// The meta section is parsed exactly: it consumes the body, every
+    /// declared entry is complete, and key 0 is refused. Reached by editing
+    /// the plaintext behind the AEAD, as a key holder would.
+    ///
+    /// Not under Miri: the WOTS+ key generations are too slow under the
+    /// interpreter.
+    #[cfg(not(miri))]
+    #[test]
+    fn the_meta_section_is_parsed_exactly_and_refuses_garbage() {
+        let accts = two_accounts();
+        let orphan_tag = [0xEEu8; ADDR_TAG_LEN];
+        let mut meta: Meta = Meta::new();
+        meta.insert(IMPORTED_TAG, [(META_KEY_DISPLAY_NAME, b"alpha".to_vec())].into());
+        meta.insert(orphan_tag, [(META_KEY_DISPLAY_NAME, b"ghost".to_vec())].into());
+        let image = seal_at_with(&refs(&accts), &meta, 7);
+        let meta_at = BODY_HEADER_LEN + 2 * RECORD_LEN;
+
+        // One byte appended past the declared entries: the section no longer
+        // consumes the body.
+        let long = reseal(&image, |p| p.push(0));
+        assert!(
+            matches!(
+                parse_with_key(&long, test_key()),
+                Err(Error::Corrupt { what: "meta section does not consume the body exactly", .. })
+            ),
+            "a meta section one byte short of the body was not refused"
+        );
+
+        // A value cut in half: the declared length runs past the body.
+        let short = reseal(&image, |p| {
+            // Keep the first frame whole and the second frame up to two
+            // bytes into its value: the declared length no longer fits.
+            p.truncate(meta_at + 2 + (ADDR_TAG_LEN + 2) + 2 + 2 + 5 + ADDR_TAG_LEN + 2 + 2 + 2 + 2)
+        });
+        assert!(
+            matches!(
+                parse_with_key(&short, test_key()),
+                Err(Error::Corrupt { what: "meta section value", .. })
+            ),
+            "a meta value longer than the body was not refused"
+        );
+
+        // The account count declares two accounts but names none.
+        let empty = reseal(&image, |p| p.truncate(meta_at + 2));
+        assert!(
+            matches!(
+                parse_with_key(&empty, test_key()),
+                Err(Error::Corrupt { what: "meta section tag", .. })
+            ),
+            "a meta account count with no frames behind it was not refused"
+        );
+
+        // Key 0: invalid by the registry's own definition.
+        let zero = reseal(&image, |p| {
+            let at = meta_at + 2 + ADDR_TAG_LEN + 2;
+            p[at..at + 2].copy_from_slice(&0u16.to_le_bytes());
+        });
+        assert!(
+            matches!(
+                parse_with_key(&zero, test_key()),
+                Err(Error::Corrupt { what: "meta key is 0", .. })
+            ),
+            "a meta key of 0 was not refused"
+        );
+
+        // A value length that overruns the body by two bytes.
+        let over = reseal(&image, |p| {
+            let at = meta_at + 2 + ADDR_TAG_LEN + 2 + 2;
+            p[at..at + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        });
+        assert!(
+            matches!(
+                parse_with_key(&over, test_key()),
+                Err(Error::Corrupt { what: "meta section value", .. })
+            ),
+            "a value length of 65535 with a 5-byte value behind it was not refused"
+        );
+
+        // Control: the untouched image still parses.
+        assert!(parse_with_key(&image, test_key()).is_ok(), "the good image stopped parsing");
+        println!("  meta refusals: over-long body, cut value, bare count, key 0, over-long value length");
+    }
+
+    /// A captured version-5 store with no meta section and its named
+    /// sibling, written by this crate's own API through the harness's fixed
+    /// entropy (`testdata/README.md` has both capture recipes).
+    ///
+    /// * `keystore_v5_snapshot.bin`: 307 bytes, a version-4 body's exact
+    ///   length; generation 2, one derived record at index 0, no meta
+    ///   section.
+    /// * `keystore_v5_named_snapshot.bin`: the same store one commit later
+    ///   with the display name "cafe over e" (`café`, 5 UTF-8 bytes);
+    ///   generation 3, and the meta section is exactly 33 bytes: the count,
+    ///   one account frame, and the name entry.
+    ///
+    /// Both are parsed with the captured key, the harness's password and
+    /// salt at `CHEAP_FOR_TESTS` -- the same derivation `captured_key` does
+    /// for the version-3 reservation capture.
+    #[test]
+    fn the_captured_v5_stores_hold_what_their_table_rows_say() {
+        assert_eq!(&V5_SNAPSHOT[..8], b"MCMKSTOR");
+        assert_eq!(u16::from_le_bytes([V5_SNAPSHOT[8], V5_SNAPSHOT[9]]), VERSION, "the bare capture is not version 5");
+        assert_eq!(
+            V5_SNAPSHOT.len(),
+            HEADER_LEN + BODY_HEADER_LEN + RECORD_LEN + TRAILER_LEN,
+            "51 header + (45 + 195) body + 16 tag, and no meta section to lengthen it"
+        );
+        let parsed = parse_with_key(V5_SNAPSHOT, captured_key()).expect("the bare v5 capture parses");
+        assert_eq!(parsed.generation, 2, "create, adopt, add: two commits after the empty image");
+        assert_eq!(parsed.slots.len(), 1);
+        let slot = parsed.slots.get(&IMPORTED_TAG).expect("the capture's one account is F-address-widths' master at index 0");
+        assert_eq!(slot.account.kind(), AccountKind::Derived);
+        assert_eq!(slot.account.wots_index().get(), 0, "the account sits at position 0");
+        assert_eq!((slot.pending, slot.settled), (None, None), "the bare capture carries no reservation");
+        assert!(parsed.meta.is_empty(), "the bare capture carries a meta section");
+
+        assert_eq!(u16::from_le_bytes([V5_NAMED_SNAPSHOT[8], V5_NAMED_SNAPSHOT[9]]), VERSION, "the named capture is not version 5");
+        // 51 header + (45 + 195) body + 16 tag + the 33-byte meta section.
+        assert_eq!(V5_NAMED_SNAPSHOT.len(), 307 + 33, "the named capture is the bare store plus its meta section");
+        // The meta section is inside the ciphertext, so the plaintext is
+        // decrypted and its bytes asserted there.
+        let plain = decrypted_body(V5_NAMED_SNAPSHOT, captured_key());
+        let meta_at = BODY_HEADER_LEN + RECORD_LEN;
+        assert_eq!(plain.len(), meta_at + 33, "the named body is not the records plus 33 meta bytes");
+        assert_eq!(plain[meta_at..meta_at + 2], 1u16.to_le_bytes(), "the meta section's account count is not 1");
+        assert_eq!(&plain[meta_at + 2..meta_at + 22], IMPORTED_TAG, "the meta frame's tag is not the account's");
+        assert_eq!(&plain[meta_at + 22..meta_at + 24], 1u16.to_le_bytes(), "the frame's entry count is not 1");
+        assert_eq!(
+            &plain[meta_at + 24..meta_at + 33],
+            &[1u8, 0, 5, 0, b'c', b'a', b'f', 0xC3, 0xA9],
+            "the name entry is not key 1, length 5, the UTF-8 bytes of café"
+        );
+        let parsed = parse_with_key(V5_NAMED_SNAPSHOT, captured_key()).expect("the named v5 capture parses");
+        assert_eq!(parsed.generation, 3, "the name's commit is the third after the empty image");
+        assert_eq!(parsed.slots.len(), 1, "the meta section must not add a record");
+        let named = parsed.meta.get(&IMPORTED_TAG).expect("the named capture's meta frame");
+        assert_eq!(
+            named.get(&META_KEY_DISPLAY_NAME).map(Vec::as_slice),
+            Some("café".as_bytes()),
+            "the captured name did not read back as the UTF-8 bytes that were written"
+        );
+        println!(
+            "  v5 captures: {} bytes with no meta section and {} with one name, each parsed under the \
+             captured key with the table row's generation, record and entries",
+            V5_SNAPSHOT.len(),
+            V5_NAMED_SNAPSHOT.len()
+        );
     }
 }
