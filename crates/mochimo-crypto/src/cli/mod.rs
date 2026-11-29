@@ -732,6 +732,14 @@ fn cmd_balance<M: Medium, T: Transport>(w: &Wallet<M, T>, show_archived: bool) -
         }
         Err(e) => return Outcome::Failed(e),
     }
+    match w.store().orphans() {
+        Ok(orphans) => {
+            for tag in orphans {
+                notices.push(StoreNotice::Orphan { tag });
+            }
+        }
+        Err(e) => return Outcome::Failed(e),
+    }
     for d in w.diverged() {
         let reverted = matches!(d, Divergence::IndexMismatch { reverted_settle: Some(_), .. });
         if reverted && w.store().archived(&d.tag()) == Ok(true) {
@@ -984,6 +992,14 @@ fn cmd_status<M: Medium, T: Transport>(
         Ok(tolerated) => {
             for (t, what) in tolerated {
                 notices.push(StoreNotice::Tolerated { tag: t, what });
+            }
+        }
+        Err(e) => return Outcome::Failed(e),
+    }
+    match store.orphans() {
+        Ok(orphans) => {
+            for t in orphans {
+                notices.push(StoreNotice::Orphan { tag: t });
             }
         }
         Err(e) => return Outcome::Failed(e),

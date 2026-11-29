@@ -956,6 +956,24 @@ impl<M: Medium> Keystore<M> {
         }
     }
 
+    /// The tags whose metadata outlived their records: a store written by a
+    /// build that could remove accounts, or whose meta section was edited by
+    /// its holder. The metadata is preserved verbatim through every rewrite
+    /// and never blocks any account; removal is an operator's decision, and
+    /// no command makes it yet.
+    ///
+    /// # Errors
+    ///
+    /// The store's own read refusals.
+    pub fn orphans(&self) -> Result<Vec<Tag>> {
+        let (_, slots, meta) = self.live()?;
+        Ok(meta
+            .keys()
+            .copied()
+            .filter(|tag| !slots.contains_key(tag))
+            .collect())
+    }
+
     /// The format version this handle opened, once a commit under this
     /// handle has rewritten the store in the current version. `None` for a
     /// store created by this build, a current-version store, or an older

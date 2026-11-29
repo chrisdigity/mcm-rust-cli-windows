@@ -3125,3 +3125,47 @@ fn tolerated_decoration_is_reported_and_normalized_by_the_next_write() {
         "the rewrite changed the account's index"
     );
 }
+
+/// Metadata attached to a tag with no record is reported through the
+/// structured accessor, survives every rewrite and reopen, and blocks no
+/// account: the store's one healthy account operates normally beside it
+/// (`testdata/README.md` has the capture recipe).
+#[test]
+fn orphaned_metadata_is_reported_survives_every_rewrite_and_blocks_no_account() {
+    const V5_ORPHAN: &[u8] = include_bytes!("../testdata/keystore_v5_orphan_snapshot.bin");
+    const ORPHAN: [u8; 20] = [0xEE; 20];
+    let dir = ScratchDir::new("orphan-metadata");
+    drop(Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}")));
+    write_snapshot(&dir, V5_ORPHAN);
+    let mut ks = Keystore::open(dir.path(), &keystore_harness::unlock()).unwrap_or_else(|e| panic!("{e}"));
+
+    // The accessor names the orphaned tag, and the store's one account is
+    // neither locked nor otherwise touched by it.
+    assert_eq!(
+        ks.orphans().unwrap_or_else(|e| panic!("{e}")),
+        vec![ORPHAN],
+        "the orphan accessor did not name the tag with metadata and no record"
+    );
+    assert!(ks.locks().unwrap_or_else(|e| panic!("{e}")).is_empty(), "orphan metadata locked an account");
+    let view = ks.view(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert_eq!(view.wots_index, pos(0), "the orphan changed the healthy account's view");
+
+    // No account is blocked: the healthy account's record-changing
+    // operations and metadata writes both work.
+    let _r = ks.persist_advance(&IMPORTED_TAG, &DIGEST, FIGURES).unwrap_or_else(|e| panic!("{e}"));
+    let _durable = ks.set_display_name(&IMPORTED_TAG, b"healthy").unwrap_or_else(|e| panic!("{e}"));
+
+    // The orphan survives the rewrites: same tag, still reported.
+    assert_eq!(
+        ks.orphans().unwrap_or_else(|e| panic!("{e}")),
+        vec![ORPHAN],
+        "a commit removed or renamed the orphaned metadata"
+    );
+    drop(ks);
+    let ks = reopen("orphan metadata", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.orphans().unwrap_or_else(|e| panic!("{e}")),
+        vec![ORPHAN],
+        "the orphaned metadata did not survive the reopen"
+    );
+}

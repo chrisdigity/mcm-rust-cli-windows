@@ -9312,3 +9312,35 @@ fn the_wallets_mutable_store_manages_metadata() {
         "the cleared name came back from disk"
     );
 }
+
+/// The notice line names orphaned metadata: metadata rides on a tag with no
+/// record, the store keeps it, and the page says so where the operator is
+/// looking (`testdata/README.md` has the capture recipe).
+#[test]
+fn the_notice_line_names_orphaned_metadata_on_balance_and_status() {
+    const V5_ORPHAN: &[u8] = include_bytes!("../testdata/keystore_v5_orphan_snapshot.bin");
+    let dir = ScratchDir::new("cli-notice-orphan");
+    drop(Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}")));
+    dir.write_snapshot(V5_ORPHAN);
+    // The store's one account reconciles at its position 0, so the pages
+    // are the ordinary ones and the notice rides on top.
+    let make_chain = || Chain::new(&[(TAG, ChainState::At(addr_at(0), 9))]);
+
+    let ks = Keystore::open(dir.path(), &keystore_harness::unlock()).unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(make_chain()), &Command::Balance { show_archived: false });
+    assert_eq!(r.code, Code::Ok, "balance refused beside orphaned metadata:
+{}", r.text);
+    assert_says(&r, "NOTICES:", "the notice line");
+    assert_says(&r, "ORPHANED METADATA", "the orphan's marker");
+    assert_says(&r, &tag_destination(), "the healthy account still lists");
+    let orphan = mochimo_crypto::addr::tag_to_base58(&[0xEE; 20]).unwrap_or_else(|e| panic!("{e}"));
+    assert_says(&r, &orphan, "the orphaned tag named by its destination");
+
+    let ks = Keystore::open(dir.path(), &keystore_harness::unlock()).unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(make_chain()), &Command::Status { tag: TAG, scan_to: None });
+    assert_eq!(r.code, Code::Ok, "status refused beside orphaned metadata:
+{}", r.text);
+    assert_says(&r, "NOTICES:", "the notice line");
+    assert_says(&r, "ORPHANED METADATA", "the orphan's marker");
+    assert_says(&r, "in sync", "the status page's own answer");
+}

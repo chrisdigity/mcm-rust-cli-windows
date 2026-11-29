@@ -198,6 +198,19 @@ fn store_notices(notices: &[StoreNotice]) -> String {
                     hex_bytes(tag)
                 )),
             },
+            StoreNotice::Orphan { tag } => match destination(tag) {
+                Ok(dest) => out.push_str(&format!(
+                    "  ORPHANED METADATA {dest}: metadata rides on this tag but no record \
+                     does. The store keeps it exactly as written and nothing is blocked by \
+                     it; no command removes it.\n"
+                )),
+                Err(_) => out.push_str(&format!(
+                    "  ORPHANED METADATA tag {}: metadata rides on this tag but no record \
+                     does. The store keeps it exactly as written and nothing is blocked by \
+                     it; no command removes it.\n",
+                    hex_bytes(tag)
+                )),
+            },
         }
     }
     out.push('\n');

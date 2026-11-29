@@ -2345,6 +2345,12 @@ mod tests {
     const V5_DECORATION_SNAPSHOT: &[u8; 307] =
         include_bytes!("../../testdata/keystore_v5_decoration_snapshot.bin");
 
+    /// The bare v5 store with one orphaned meta frame: the meta section
+    /// carries a name entry for a tag with no record, as a build that could
+    /// remove accounts would leave behind. 344 bytes, generation 2.
+    const V5_ORPHAN_SNAPSHOT: &[u8; 344] =
+        include_bytes!("../../testdata/keystore_v5_orphan_snapshot.bin");
+
     /// The key the captured v3 reservation was sealed under: the test
     /// harness's password and salt at `CHEAP_FOR_TESTS`. Derived once and
     /// cached. The version-5 captures are sealed under it too.
@@ -3825,6 +3831,9 @@ mod tests {
     /// * `keystore_v5_decoration_snapshot.bin`: the same store recipe with
     ///   a spent_index of 7 while no block is occupied, edited behind the
     ///   AEAD; generation 2. The arm tolerates and reports it.
+    /// * `keystore_v5_orphan_snapshot.bin`: the bare store plus a meta
+    ///   section whose one frame names a tag with no record, generation 2.
+    ///   The orphaned name entry rides every rewrite verbatim.
     ///
     /// Each is parsed with the captured key, the harness's password and
     /// salt at `CHEAP_FOR_TESTS` -- the same derivation `captured_key` does
@@ -3980,18 +3989,47 @@ mod tests {
         assert_eq!(slot.pending, None, "decoration became a block");
         assert_eq!(parsed.slots.get(&IMPORTED_TAG).map(|s| s.account.as_ref().expect("live").wots_index().get()), Some(1), "the decoration capture's index changed");
 
+        // The orphan capture: metadata rides on a tag with no record. The
+        // store's one record is the bare capture's account, untouched, and
+        // the meta section carries one frame for the orphaned tag with the
+        // name entry its earlier build left.
+        const ORPHAN_TAG: Tag = [0xEE; ADDR_TAG_LEN];
+        assert_eq!(u16::from_le_bytes([V5_ORPHAN_SNAPSHOT[8], V5_ORPHAN_SNAPSHOT[9]]), VERSION, "the orphan capture is not version 5");
+        assert_eq!(
+            V5_ORPHAN_SNAPSHOT.len(),
+            HEADER_LEN + BODY_HEADER_LEN + RECORD_LEN + TRAILER_LEN + 37,
+            "51 header + (45 + 195 + 37) body + 16 tag: the 37 bytes are the meta section, \
+             one frame for the orphaned tag"
+        );
+        let parsed = parse_with_key(V5_ORPHAN_SNAPSHOT, captured_key()).expect("the orphan capture did not open");
+        assert_eq!(parsed.generation, 2, "create, adopt, add: two commits after the empty image");
+        assert_eq!(parsed.slots.len(), 1, "the orphaned metadata must not add a record");
+        let slot = parsed.slots.get(&IMPORTED_TAG).expect("the orphan capture's one record");
+        assert!(slot.lock.is_none(), "orphan metadata locked the record's account");
+        assert_eq!(slot.account.as_ref().expect("live").wots_index().get(), 0, "the orphan changed the record");
+        assert!(!parsed.meta.contains_key(&IMPORTED_TAG), "the record's account grew a meta frame");
+        let entries = parsed.meta.get(&ORPHAN_TAG).expect("the orphan capture's meta frame");
+        assert_eq!(entries.len(), 1, "the orphan frame is not the one name entry");
+        assert_eq!(
+            entries.get(&MetaKey::Standard(META_KEY_DISPLAY_NAME)).map(Vec::as_slice),
+            Some(&b"left here"[..]),
+            "the orphaned name entry did not read back as the bytes its build left"
+        );
+
         println!(
             "  v5 captures: {} bytes with no meta section, {} with one name, {} with one name and \
              three custom keys, {} archived under a name (flags 0b100), {} archived with an open \
-             reservation (flags 0b101), {} locked (0b011), {} decorated, each parsed under the \
-             captured key with the table row's generation, record and entries",
+             reservation (flags 0b101), {} locked (0b011), {} decorated, {} with one orphaned \
+             meta frame, each parsed under the captured key with the table row's generation, \
+             record and entries",
             V5_SNAPSHOT.len(),
             V5_NAMED_SNAPSHOT.len(),
             V5_CUSTOM_KEYS_SNAPSHOT.len(),
             V5_ARCHIVED_SNAPSHOT.len(),
             V5_ARCHIVED_RESERVED_SNAPSHOT.len(),
             V5_LOCKED_SNAPSHOT.len(),
-            V5_DECORATION_SNAPSHOT.len()
+            V5_DECORATION_SNAPSHOT.len(),
+            V5_ORPHAN_SNAPSHOT.len()
         );
     }
 }

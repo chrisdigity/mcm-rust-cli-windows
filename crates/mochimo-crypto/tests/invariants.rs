@@ -5606,6 +5606,14 @@ const DECLARED_UNRESOLVED_SRC_NAMES: &[(&str, &str)] = &[
          dangling citation.",
     ),
     (
+        "keystore_v5_orphan_snapshot",
+        "a testdata file name, `testdata/keystore_v5_orphan_snapshot.bin`: \
+         the version-5 capture whose meta section carries a name entry for a tag with no \
+         record, embedded by `format.rs`'s fixture-pin test through `include_bytes!`. A file \
+         name and no `fn` carries it; a renamed file is a compile error at the \
+         `include_bytes!`, not a dangling citation.",
+    ),
+    (
         "account_literal_is_not_constructible",
         "a trybuild compile-fail case, `ui/fail/account_literal_is_not_constructible.rs`. \
          Case stems are file names and no `fn` carries them; the partition test reads the \
@@ -8080,7 +8088,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         ".expect()",
-        93,
+        97,
         "inside the #[cfg(test)] KAT module: unwrapping encode/parse on the \
          known-good image, and `Account::import` on the fixture pair the KAT \
          builds its imported record from. Encryption at rest added ten, all in the \
@@ -8110,7 +8118,9 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          unknown-kind block (its slot lookup, its lock read, the live \
          other-account lookup, and its re-encode) and `v4_pin_key`'s derivation. \
          Out-of-order records added one: the lock test's re-encode of the \
-         swapped state. The archive bit added \
+         swapped state. The orphan fixture pin added four: the orphan \
+         capture's parse, its record lookup, its meta-frame lookup, and the \
+         record's account read. The archive bit added \
          eight: the flags-byte test's slot lookups and parses (the three composed \
          states' slot lookup, the 0b001 parse, the 0b001 slot lookup) and the two new \
          capture pins' parses, slot lookups, and the reservation's figures read.",
@@ -8118,7 +8128,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert!",
-        53,
+        55,
         "same #[cfg(test)] KAT module: the malformation rows (each prefix \
          truncation and the variant-specific refusals), which format v2 grew by \
          the derived first-key padding, the two imported-record \
@@ -8135,7 +8145,9 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          no-account check, and the lock-spread check). Out-of-order records \
          added one: the lock test's no-lock check over the swapped state. The \
          version-4 arm's refusal rows added two: the pin re-sealed with an \
-         undefined state byte and with a broken relation. The archive bit added \
+         undefined state byte and with a broken relation. The orphan fixture \
+         pin added two: the no-lock check and the no-meta-frame check on the \
+         record's own account. The archive bit added \
          five: the flags-byte test's composed-state archive assertions (looped over 0b100, \
          0b101, 0b110), its 0b001 negative control, its odd-state refusal loop (0b011 and \
          the bits above bit 2), and the two capture pins' archive-state assertions.",
@@ -8143,7 +8155,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert_eq!",
-        152,
+        159,
         "same #[cfg(test)] KAT module: the hand-assembled image against \
          encode, the parsed fields against the literals, and the \
          image length against the closed formula plus the captured v1 \
@@ -8164,7 +8176,10 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          the tolerated state. The unknown kind and out-of-order records added four: \
          the lock test's reason equality on the unknown kind, its verbatim-ride \
          assertion on the unknown-kind record, its tolerated-entry equality on the \
-         swapped records, and its rebuild-to-canonical assertion.",
+         swapped records, and its rebuild-to-canonical assertion. The orphan \
+         fixture pin added seven: the version word, the length decomposition, \
+         the generation, the record count, the record's index, the orphan \
+         frame's entry count, and the orphaned name entry's bytes.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",

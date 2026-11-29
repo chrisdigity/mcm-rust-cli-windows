@@ -48,6 +48,12 @@ pub enum StoreNotice {
     RevertedSettle {
         tag: Tag,
     },
+    /// Metadata rides on this tag but no record does: the orphaned metadata
+    /// the store preserves verbatim. Nothing is blocked by it, and no
+    /// command removes it yet.
+    Orphan {
+        tag: Tag,
+    },
 }
 
 /// One account's line in a listing, as the store holds it.
