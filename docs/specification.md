@@ -1258,6 +1258,7 @@ Thirteen real files are kept and read by the test suite. They are recordings of 
 | `keystore_v5_archived_snapshot.bin` | 342 | 8/1/1 | the same store archived under a name: flags `0b100` |
 | `keystore_v5_archived_reserved_snapshot.bin` | 307 | 8/1/1 | the same store archived with a reservation open: flags `0b101` |
 | `keystore_v5_locked_snapshot.bin` | 307 | 8/1/1 | the same store with flags `0b011`: a locked account whose bytes ride every rewrite verbatim |
+| `keystore_v5_locked_archived_snapshot.bin` | 307 | 8/1/1 | the same store with flags `0b111`: both blocks claimed beside the archive bit; the lock keeps the record's own bit 2, and the rollback repair preserves it |
 | `keystore_v5_decoration_snapshot.bin` | 307 | 8/1/1 | the same store with tolerated decoration: reported on open, normalized by the next write |
 | `keystore_v5_orphan_snapshot.bin` | 344 | 8/1/1 | the same store with one orphaned meta frame: preserved verbatim, reported, blocking nothing |
 

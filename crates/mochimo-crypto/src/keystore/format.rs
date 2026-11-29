@@ -2367,6 +2367,14 @@ mod tests {
     const V5_LOCKED_SNAPSHOT: &[u8; 307] =
         include_bytes!("../../testdata/keystore_v5_locked_snapshot.bin");
 
+    /// [`V5_LOCKED_SNAPSHOT`]'s recipe with the archive bit beside the
+    /// both-blocks claim: the record's flags byte is `0b111`, so the account
+    /// is locked for the same reason and the slot keeps the record's own bit
+    /// 2. 307 bytes, generation 2, sealed under the same fixed inputs (the
+    /// capture recipe is in `testdata/README.md`).
+    const V5_LOCKED_ARCHIVED_SNAPSHOT: &[u8; 307] =
+        include_bytes!("../../testdata/keystore_v5_locked_archived_snapshot.bin");
+
     /// [`V5_LOCKED_SNAPSHOT`]'s store with the decoration the version-5 arm
     /// tolerates instead: a spent_index of 7 while no block is occupied.
     /// 307 bytes, generation 2.
@@ -4015,6 +4023,24 @@ mod tests {
         assert_eq!(lock.reason, "the record claims both an open and a settled block");
         let account = slot.account.as_ref().expect("the kind parsed, so the account is present");
         assert_eq!(account.wots_index().get(), 1, "the locked capture's account is not at index 1");
+
+        // The locked-and-archived capture: the record claims both blocks
+        // beside the archive bit (flags 0b111), so the account is locked for
+        // the same reason and the slot keeps the record's own bit 2.
+        assert_eq!(u16::from_le_bytes([V5_LOCKED_ARCHIVED_SNAPSHOT[8], V5_LOCKED_ARCHIVED_SNAPSHOT[9]]), VERSION, "the locked-archived capture is not version 5");
+        assert_eq!(V5_LOCKED_ARCHIVED_SNAPSHOT.len(), 307, "the locked-archived capture is not a one-record image");
+        let plain = decrypted_body(V5_LOCKED_ARCHIVED_SNAPSHOT, captured_key());
+        assert_eq!(plain[BODY_HEADER_LEN + PENDING_FLAG_OFF], 0b111, "the locked-archived capture's flags byte is not 0b111");
+        let parsed = parse_with_key(V5_LOCKED_ARCHIVED_SNAPSHOT, captured_key()).expect("the locked-archived capture did not open");
+        assert_eq!(parsed.generation, 2, "the locked-archived capture is not the two-commit image");
+        assert!(parsed.tolerated.is_empty(), "the locked-archived capture reported tolerance");
+        let slot = parsed.slots.get(&IMPORTED_TAG).expect("the locked-archived capture's slot");
+        let lock = slot.lock.as_ref().expect("the locked-archived capture's account is not locked");
+        assert_eq!(lock.reason, "the record claims both an open and a settled block");
+        assert!(slot.archived, "the locked slot did not keep the record's own archive bit");
+        let account = slot.account.as_ref().expect("the kind parsed, so the account is present");
+        assert_eq!(account.wots_index().get(), 1, "the locked-archived capture's account is not at index 1");
+
         // The decoration capture: the spent_index is set while no block is
         // occupied; the arm tolerates it, reports it, and keeps the record's
         // clean meaning.
@@ -4057,7 +4083,8 @@ mod tests {
         println!(
             "  v5 captures: {} bytes with no meta section, {} with one name, {} with one name and \
              three custom keys, {} archived under a name (flags 0b100), {} archived with an open \
-             reservation (flags 0b101), {} locked (0b011), {} decorated, {} with one orphaned \
+             reservation (flags 0b101), {} locked (0b011), {} locked with the archive bit (0b111), \
+             {} decorated, {} with one orphaned \
              meta frame, each parsed under the captured key with the table row's generation, \
              record and entries",
             V5_SNAPSHOT.len(),
@@ -4066,6 +4093,7 @@ mod tests {
             V5_ARCHIVED_SNAPSHOT.len(),
             V5_ARCHIVED_RESERVED_SNAPSHOT.len(),
             V5_LOCKED_SNAPSHOT.len(),
+            V5_LOCKED_ARCHIVED_SNAPSHOT.len(),
             V5_DECORATION_SNAPSHOT.len(),
             V5_ORPHAN_SNAPSHOT.len()
         );

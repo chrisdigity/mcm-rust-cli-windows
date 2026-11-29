@@ -5597,6 +5597,15 @@ const DECLARED_UNRESOLVED_SRC_NAMES: &[(&str, &str)] = &[
          renamed file is a compile error at the `include_bytes!`, not a dangling citation.",
     ),
     (
+        "keystore_v5_locked_archived_snapshot",
+        "a testdata file name, `testdata/keystore_v5_locked_archived_snapshot.bin`: \
+         the version-5 capture whose record claims both reservation blocks beside the archive \
+         bit (flags 0b111), so the account is locked and the slot keeps the record's own bit 2, \
+         embedded by `format.rs`'s fixture-pin test through `include_bytes!`. A file name and no \
+         `fn` carries it; a renamed file is a compile error at the `include_bytes!`, not a \
+         dangling citation.",
+    ),
+    (
         "keystore_v5_decoration_snapshot",
         "a testdata file name, `testdata/keystore_v5_decoration_snapshot.bin`: \
          the version-5 capture whose record carries decoration without meaning (a spent_index \
@@ -8088,7 +8097,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         ".expect()",
-        97,
+        101,
         "inside the #[cfg(test)] KAT module: unwrapping encode/parse on the \
          known-good image, and `Account::import` on the fixture pair the KAT \
          builds its imported record from. Encryption at rest added ten, all in the \
@@ -8123,12 +8132,14 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          record's account read. The archive bit added \
          eight: the flags-byte test's slot lookups and parses (the three composed \
          states' slot lookup, the 0b001 parse, the 0b001 slot lookup) and the two new \
-         capture pins' parses, slot lookups, and the reservation's figures read.",
+         capture pins' parses, slot lookups, and the reservation's figures read. The \
+         locked-archived capture pin added four: its parse, its slot lookup, \
+         its lock read, and the account read behind the lock.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert!",
-        55,
+        57,
         "same #[cfg(test)] KAT module: the malformation rows (each prefix \
          truncation and the variant-specific refusals), which format v2 grew by \
          the derived first-key padding, the two imported-record \
@@ -8150,12 +8161,14 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          record's own account. The archive bit added \
          five: the flags-byte test's composed-state archive assertions (looped over 0b100, \
          0b101, 0b110), its 0b001 negative control, its odd-state refusal loop (0b011 and \
-         the bits above bit 2), and the two capture pins' archive-state assertions.",
+         the bits above bit 2), and the two capture pins' archive-state assertions. The \
+         locked-archived capture pin added two: the empty-tolerance check and the \
+         archive-bit check on the locked slot.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert_eq!",
-        160,
+        166,
         "same #[cfg(test)] KAT module: the hand-assembled image against \
          encode, the parsed fields against the literals, and the \
          image length against the closed formula plus the captured v1 \
@@ -8182,7 +8195,10 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          frame's entry count, and the orphaned name entry's bytes. The locked \
          slot's own bit 2 added one: the odd-state refusal loop's equality \
          (0b111 joined the loop for the both-blocks claim beside the archive \
-         bit) that each locked slot keeps the record's archive bit.",
+         bit) that each locked slot keeps the record's archive bit. The \
+         locked-archived capture pin added six: the version word, the length \
+         decomposition, the plaintext flags byte, the generation, the lock \
+         reason, and the record's index.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
