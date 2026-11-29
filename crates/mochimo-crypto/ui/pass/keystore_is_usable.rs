@@ -41,8 +41,8 @@ fn main() {
     let r2 = ks.persist_advance_to(&TAG, next).expect("advance_to");
     assert_eq!(r2.index().get(), 2);
     assert_eq!(ks.view(&TAG).expect("view").map(|v| v.wots_index), Some(WotsIndex::ZERO.advanced().unwrap().advanced().unwrap()));
-    let (records, unreadable) = ks.into_records().expect("records");
-    assert!(unreadable.is_empty(), "a healthy store reported unreadable records: {unreadable:?}");
-    assert!(matches!(records.as_slice(), [AccountRecord::Imported { .. }]));
+    let exported = ks.into_records().expect("records");
+    assert!(exported.unreadable.is_empty(), "a healthy store reported unreadable records");
+    assert!(matches!(exported.records.as_slice(), [AccountRecord::Imported { .. }]));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -3076,9 +3076,9 @@ fn spend_state_is_never_observed_half_advanced() {
             .unwrap_or_else(|| panic!("interruption point {k}: derived account vanished"));
         assert_eq!(derived.wots_index.get(), 5, "interruption point {k}: the sibling account moved");
         let mut roots = 0;
-        let (records, unreadable) = ks.into_records().unwrap_or_else(|e| panic!("{e}"));
-        assert!(unreadable.is_empty(), "interruption point {k}: unreadable records appeared: {unreadable:?}");
-        for r in records {
+        let exported = ks.into_records().unwrap_or_else(|e| panic!("{e}"));
+        assert!(exported.unreadable.is_empty(), "interruption point {k}: unreadable records appeared: {:?}", exported.unreadable);
+        for r in exported.records {
             match r {
                 AccountRecord::Imported { root, .. } => {
                     assert_eq!(root.expose(), &ROOT, "interruption point {k}: the root did not survive");

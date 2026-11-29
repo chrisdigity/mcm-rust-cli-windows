@@ -311,6 +311,19 @@ enum State {
     Poisoned(Error),
 }
 
+/// What [`Keystore::into_records`] yields: every account's record, and the
+/// tags whose records carry no meaning this build can convert, each with the
+/// lock's reason in [`Keystore::locks`]' shape.
+///
+/// No `Debug` or equality: the records carry key material, and the crate
+/// gives neither to a holder of it.
+pub struct ExportedRecords {
+    pub records: Vec<AccountRecord>,
+    /// The locked tags this build could not convert. Empty for a store
+    /// whose every record parsed.
+    pub unreadable: Vec<(Tag, &'static str)>,
+}
+
 /// The keystore handle. Exclusive writer: by the lock across processes and by
 /// `&mut self` within one. No `Clone` (two handles would be two writers), no
 /// `Default`, no `PartialEq`.
@@ -1938,11 +1951,11 @@ impl<M: Medium> Keystore<M> {
     ///
     /// A locked record whose kind this build does not read has no `Account`
     /// to convert, so it is not among the records. It is not dropped
-    /// silently: its tag and the lock's reason come back in the second vec,
-    /// in the same shape [`Self::locks`] reports, so a caller can surface
-    /// the omission through its own reporting instead of discovering it by
+    /// silently: its tag and the lock's reason come back in `unreadable`, in
+    /// the same shape [`Self::locks`] reports, so a caller can surface the
+    /// omission through its own reporting instead of discovering it by
     /// counting. The returned records' meaning is unchanged.
-    pub fn into_records(self) -> Result<(Vec<AccountRecord>, Vec<(Tag, &'static str)>)> {
+    pub fn into_records(self) -> Result<ExportedRecords> {
         match self.state {
             State::Live { slots, .. } => {
                 let mut records = Vec::with_capacity(slots.len());
@@ -1960,7 +1973,7 @@ impl<M: Medium> Keystore<M> {
                         }
                     }
                 }
-                Ok((records, unreadable))
+                Ok(ExportedRecords { records, unreadable })
             }
             State::Poisoned(first) => Err(Error::Poisoned {
                 first: Box::new(first),
@@ -2118,13 +2131,13 @@ mod tests {
             }
             State::Poisoned { .. } => panic!("a fresh open is not poisoned"),
         }
-        let (records, unreadable) = ks.into_records().unwrap_or_else(|e| panic!("{e}"));
+        let exported = ks.into_records().unwrap_or_else(|e| panic!("{e}"));
         assert!(
-            records.is_empty(),
+            exported.records.is_empty(),
             "a store whose one slot is unreadable yielded a record"
         );
         assert_eq!(
-            unreadable,
+            exported.unreadable,
             vec![(tag, "the record's kind byte is not one this build reads")],
             "the unreadable record was not reported beside the records"
         );

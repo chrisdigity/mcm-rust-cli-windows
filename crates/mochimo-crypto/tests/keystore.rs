@@ -64,9 +64,9 @@ fn create_then_open_round_trips_both_kinds() {
     assert_eq!(v.kind, AccountKind::Imported);
     assert_eq!(v.wots_index, WotsIndex::ZERO);
     let mut roots = 0;
-    let (records, unreadable) = ks.into_records().unwrap_or_else(|e| panic!("{e}"));
-    assert!(unreadable.is_empty(), "a healthy store reported unreadable records: {unreadable:?}");
-    for r in records {
+    let exported = ks.into_records().unwrap_or_else(|e| panic!("{e}"));
+    assert!(exported.unreadable.is_empty(), "a healthy store reported unreadable records: {:?}", exported.unreadable);
+    for r in exported.records {
         match r {
             AccountRecord::Imported { tag, root, .. } => {
                 assert_eq!(tag, IMPORTED_TAG);
