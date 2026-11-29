@@ -5589,6 +5589,23 @@ const DECLARED_UNRESOLVED_SRC_NAMES: &[(&str, &str)] = &[
          it; a renamed file is a compile error at the `include_bytes!`, not a dangling citation.",
     ),
     (
+        "keystore_v5_locked_snapshot",
+        "a testdata file name, `testdata/keystore_v5_locked_snapshot.bin`: \
+         the version-5 capture whose record claims both reservation blocks (flags 0b011), so \
+         the account is locked and its bytes are preserved verbatim, embedded by `format.rs`'s \
+         fixture-pin test through `include_bytes!`. A file name and no `fn` carries it; a \
+         renamed file is a compile error at the `include_bytes!`, not a dangling citation.",
+    ),
+    (
+        "keystore_v5_decoration_snapshot",
+        "a testdata file name, `testdata/keystore_v5_decoration_snapshot.bin`: \
+         the version-5 capture whose record carries decoration without meaning (a spent_index \
+         set while no block is occupied), which the version-5 arm tolerates and reports, \
+         embedded by `format.rs`'s fixture-pin test through `include_bytes!`. A file name and \
+         no `fn` carries it; a renamed file is a compile error at the `include_bytes!`, not a \
+         dangling citation.",
+    ),
+    (
         "account_literal_is_not_constructible",
         "a trybuild compile-fail case, `ui/fail/account_literal_is_not_constructible.rs`. \
          Case stems are file names and no `fn` carries them; the partition test reads the \
@@ -8063,7 +8080,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         ".expect()",
-        68,
+        93,
         "inside the #[cfg(test)] KAT module: unwrapping encode/parse on the \
          known-good image, and `Account::import` on the fixture pair the KAT \
          builds its imported record from. Encryption at rest added ten, all in the \
@@ -8086,7 +8103,14 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          canonical re-parse, and the re-encode of the parsed state); the cap \
          test's at-cap parse and its entries lookup; the custom-keys capture \
          pin's parse and its meta-frame lookup; and the image-cap test's \
-         one-more-record probe, now checked against the grown bound. The archive bit added \
+         one-more-record probe, now checked against the grown bound. The taxonomy moved four and added eight: the lock-and-tolerance test's parses, slot \
+         lookups, lock reads, and the two re-encodes of the locked and tolerated \
+         states; and the flags-byte test's odd-state loop, which now opens and locks \
+         instead of refusing. The unknown kind added five: the lock test's \
+         unknown-kind block (its slot lookup, its lock read, the live \
+         other-account lookup, and its re-encode) and `v4_pin_key`'s derivation. \
+         Out-of-order records added one: the lock test's re-encode of the \
+         swapped state. The archive bit added \
          eight: the flags-byte test's slot lookups and parses (the three composed \
          states' slot lookup, the 0b001 parse, the 0b001 slot lookup) and the two new \
          capture pins' parses, slot lookups, and the reservation's figures read.",
@@ -8094,7 +8118,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert!",
-        48,
+        53,
         "same #[cfg(test)] KAT module: the malformation rows (each prefix \
          truncation and the variant-specific refusals), which format v2 grew by \
          the derived first-key padding, the two imported-record \
@@ -8104,7 +8128,14 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          mutated an image and recomputed a hash became `assert_eq!` rows \
          against one `WrongPassword`, because the AEAD gives every \
          unauthenticated change the same answer. What is left is the AAD-tamper \
-         refusal, the m_cost cap and the canonicality rows that re-seal. The anchors added seven, all in `published_vector_literals_match_the_vendored_rfc_text` and its `hex_tokens` helper: the version and parameter-line needles, the README's copy of each hash, the RFC 8439 hexdump rows, the two-hex-digit token guard and its non-empty floor, and the tag-line token guard. The encoder refusal added four: the image-cap test's one-record-more arm and its two gate probes (a zeroed buffer of exactly `MAX_IMAGE_LEN` bytes passes the length gate to the magic check; one byte more is `Range` naming both bounds), and the encode-refusal test's loop over four inconsistent reservations. Format version 4 added nine: the malformation table's seven new rows -- the state byte's domain (`bad_state`), the relation in the settled state (`settled_relation`), the figures byte's domain (`bad_figures`), the two `figures == 0 => zeros` rows (a dirty balance, a dirty block-to-live), the state-0 zero rule over the figures flag (`figures_without_block`) and the version-3 arm refusing state 2 on the real capture (`v3_state_2`) -- the dispatch test's forged-word arm over the v4 image (`WrongPassword`, because the version word is inside the AAD), and the both-blocks refusal test's `matches!` on the variant. The custom-key work added three: the cap test's two Range refusals (encode and parse of a section one byte over the 64 KiB cap) and the image-cap test's arm showing that one bare record more than the account cap, with the meta section at its cap, still fits the grown bound. The archive bit added \
+         refusal, the m_cost cap and the canonicality rows that re-seal. The anchors added seven, all in `published_vector_literals_match_the_vendored_rfc_text` and its `hex_tokens` helper: the version and parameter-line needles, the README's copy of each hash, the RFC 8439 hexdump rows, the two-hex-digit token guard and its non-empty floor, and the tag-line token guard. The encoder refusal added four: the image-cap test's one-record-more arm and its two gate probes (a zeroed buffer of exactly `MAX_IMAGE_LEN` bytes passes the length gate to the magic check; one byte more is `Range` naming both bounds), and the encode-refusal test's loop over four inconsistent reservations. Format version 4 added nine: the malformation table's seven new rows -- the state byte's domain (`bad_state`), the relation in the settled state (`settled_relation`), the figures byte's domain (`bad_figures`), the two `figures == 0 => zeros` rows (a dirty balance, a dirty block-to-live), the state-0 zero rule over the figures flag (`figures_without_block`) and the version-3 arm refusing state 2 on the real capture (`v3_state_2`) -- the dispatch test's forged-word arm over the v4 image (`WrongPassword`, because the version word is inside the AAD), and the both-blocks refusal test's `matches!` on the variant. The custom-key work added three: the cap test's two Range refusals (encode and parse of a section one byte over the 64 KiB cap) and the image-cap test's arm showing that one bare record more than the account cap, with the meta section at its cap, still fits the grown bound. The taxonomy moved four: the malformation table's lock and tolerance rows became the \
+         lock-and-tolerance test's refusals and locks, and its duplicate-tag and \
+         master-seed rows are `Malformed` now. The unknown kind added three: the \
+         lock test's unknown-kind block (the tolerance-free check, the \
+         no-account check, and the lock-spread check). Out-of-order records \
+         added one: the lock test's no-lock check over the swapped state. The \
+         version-4 arm's refusal rows added two: the pin re-sealed with an \
+         undefined state byte and with a broken relation. The archive bit added \
          five: the flags-byte test's composed-state archive assertions (looped over 0b100, \
          0b101, 0b110), its 0b001 negative control, its odd-state refusal loop (0b011 and \
          the bits above bit 2), and the two capture pins' archive-state assertions.",
@@ -8112,7 +8143,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert_eq!",
-        133,
+        152,
         "same #[cfg(test)] KAT module: the hand-assembled image against \
          encode, the parsed fields against the literals, and the \
          image length against the closed formula plus the captured v1 \
@@ -8128,7 +8159,12 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          flags-byte test's plaintext flag bytes, block round trips (including the 0b001 \
          version-4 decoding control), and its one-byte-only diff; and the two capture \
          pins' version words, length decompositions, flag bytes, name bytes, generations, \
-         and the reservation's index, digest and figures.",
+         and the reservation's index, digest and figures. The taxonomy added six: the lock-and-tolerance test's reason equalities, the \
+         verbatim-ride assertion on the locked state, and the clean-image assertion on \
+         the tolerated state. The unknown kind and out-of-order records added four: \
+         the lock test's reason equality on the unknown kind, its verbatim-ride \
+         assertion on the unknown-kind record, its tolerated-entry equality on the \
+         swapped records, and its rebuild-to-canonical assertion.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
@@ -8161,15 +8197,18 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "panic!",
-        3,
+        8,
         "The first `panic!` in this file and both inside the #[cfg(test)] \
          module: `encode_refuses_both_an_open_and_a_settled_block_in_one_record`'s control, \
          which seals each half of the refused pair alone and names the half in its message \
          (`unwrap_or_else(|e| panic!(..))`, the harness's idiom, so a failing control says \
          which half rather than `called Result::unwrap()`), and the flags-byte test's \
-         parse of the composed states, the same idiom. The format's non-test code still \
-         contains no panicking construct; the both-blocks refusal itself is `Error::Corrupt` \
-         returned from `encode`.",
+         parse of the composed states, the same idiom. The taxonomy added three: the lock-and-tolerance test's two row loops and the \
+         flags-byte test's odd-state loop, all the same idiom. The unknown kind and \
+         out-of-order records added two: the lock test's parses of the unknown-kind \
+         and swapped states, the same idiom. The format's non-test code still \
+         contains no panicking construct; the both-blocks refusal itself is a \
+         `Malformed` error returned from `encode`.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/slots.rs",

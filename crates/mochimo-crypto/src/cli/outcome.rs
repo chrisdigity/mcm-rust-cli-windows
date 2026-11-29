@@ -26,6 +26,30 @@ use super::discover::Sweep;
 use super::args::Command;
 use super::reconcile::Reviewed;
 
+/// One affected tag the notice line at the top of a page names. The
+/// decision layer carries the facts; the renderer words them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreNotice {
+    /// The account is locked for a meaning failure; `reason` is the
+    /// keystore's own, from `Keystore::locks`.
+    Locked {
+        tag: Tag,
+        reason: &'static str,
+    },
+    /// The account carries decoration the read tolerated; the next write
+    /// normalizes it. `what` is the keystore's own, from
+    /// `Keystore::tolerated`.
+    Tolerated {
+        tag: Tag,
+        what: &'static str,
+    },
+    /// The account is archived and its settle was reverted: money came back,
+    /// and the notice says so where the operator is looking.
+    RevertedSettle {
+        tag: Tag,
+    },
+}
+
 /// One account's line in a listing, as the store holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountLine {
@@ -231,6 +255,8 @@ pub enum Outcome {
     Balance {
         accounts: Vec<AccountLine>,
         awaiting: Vec<AwaitingBalance>,
+        /// The store-wide notices the page names at its top.
+        notices: Vec<StoreNotice>,
         /// Whether the operator asked to see the archived accounts too
         /// (`--show-archived`).
         show_archived: bool,
@@ -319,7 +345,12 @@ pub enum Outcome {
 
     // ---- one account, and the whole store, reconciled now ---------------
     /// `status` compared one account against the chain and got an answer.
-    Status { tag: Tag, status: AccountStatus },
+    Status {
+        tag: Tag,
+        status: AccountStatus,
+        /// The store-wide notices the page names at its top.
+        notices: Vec<StoreNotice>,
+    },
     /// `status` on an account stored before it is funded: the chain's fresh
     /// answer is still "account not found", and the record's shape makes it
     /// awaiting balance. The page is the calm one; the position-0 address is

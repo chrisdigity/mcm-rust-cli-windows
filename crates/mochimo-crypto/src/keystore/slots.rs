@@ -173,7 +173,7 @@ pub(crate) fn sort(bytes: Option<Zeroizing<Vec<u8>>>) -> Result<Content> {
         return Ok(Content::Torn);
     }
     if version != FRAME_VERSION {
-        return Err(Error::Corrupt {
+        return Err(Error::Malformed {
             what: "a slot frame of a version this build does not read, which a newer build wrote",
             offset: MAGIC.len(),
         });
@@ -202,7 +202,7 @@ pub(crate) fn take(slot0: &Content, slot1: &Content, password: &[u8]) -> Result<
     let (image0, image1) = (slot0.image(), slot1.image());
     let slot0_framed = matches!(slot0, Content::Vacant | Content::Image(_) | Content::Torn);
     if slot0_framed && matches!(slot1, Content::Absent) {
-        return Err(Error::Corrupt {
+        return Err(Error::Malformed {
             what: "slot 0 holds a frame and slot 1 is missing",
             offset: 0,
         });
@@ -210,7 +210,7 @@ pub(crate) fn take(slot0: &Content, slot1: &Content, password: &[u8]) -> Result<
     let Some(first) = image1.or(image0) else {
         return match slot0 {
             Content::Other(whole) => read_whole(whole, password),
-            _ => Err(Error::Corrupt {
+            _ => Err(Error::Malformed {
                 what: "neither slot holds an intact image",
                 offset: 0,
             }),
@@ -221,7 +221,7 @@ pub(crate) fn take(slot0: &Content, slot1: &Content, password: &[u8]) -> Result<
     for image in [image0, image1].into_iter().flatten() {
         let other = format::read_header(image)?.header;
         if other.kdf != kdf || other.salt != salt {
-            return Err(Error::Corrupt {
+            return Err(Error::Malformed {
                 what: "the two slots disagree on the salt or the key derivation",
                 offset: 0,
             });
@@ -252,7 +252,7 @@ pub(crate) fn take(slot0: &Content, slot1: &Content, password: &[u8]) -> Result<
     for candidate in found {
         match &newest {
             Some(held) if held.2.generation == candidate.2.generation => {
-                return Err(Error::Corrupt {
+                return Err(Error::Malformed {
                     what: "both slots hold one generation",
                     offset: 0,
                 });
@@ -261,7 +261,7 @@ pub(crate) fn take(slot0: &Content, slot1: &Content, password: &[u8]) -> Result<
             _ => newest = Some(candidate),
         }
     }
-    let (newest, version, parsed) = newest.ok_or(Error::Corrupt {
+    let (newest, version, parsed) = newest.ok_or(Error::Malformed {
         what: "neither slot holds an intact image",
         offset: 0,
     })?;
@@ -327,7 +327,7 @@ mod tests {
         records.sort_by_key(|record| record.tag);
         let key = crypt::derive_key(PASSWORD, salt, crypt::Kdf::CHEAP_FOR_TESTS).unwrap_or_else(|e| panic!("{e}"));
         let nonce = crypt::nonce_for(&NONCE_SEED, generation);
-        format::encode(&records, &format::Meta::new(), generation, Some(&master), crypt::Kdf::CHEAP_FOR_TESTS, salt, &key, &nonce)
+        format::encode(&records, &[], &format::Meta::new(), generation, Some(&master), crypt::Kdf::CHEAP_FOR_TESTS, salt, &key, &nonce)
             .unwrap_or_else(|e| panic!("{e}"))
     }
 
@@ -441,7 +441,7 @@ mod tests {
         later.extend_from_slice(&check);
         let refused = sort(Some(later)).err();
         assert!(
-            matches!(refused, Some(Error::Corrupt { offset: 8, .. })),
+            matches!(refused, Some(Error::Malformed { offset: 8, .. })),
             "an intact frame of version 2 was not refused at its version: {refused:?}"
         );
     }
@@ -483,9 +483,9 @@ mod tests {
             ("image 10", image(10)),
             ("image 11", image(11)),
         ];
-        let missing = Err(Error::Corrupt { what: "slot 0 holds a frame and slot 1 is missing", offset: 0 });
-        let none = Err(Error::Corrupt { what: "neither slot holds an intact image", offset: 0 });
-        let same = Err(Error::Corrupt { what: "both slots hold one generation", offset: 0 });
+        let missing = Err(Error::Malformed { what: "slot 0 holds a frame and slot 1 is missing", offset: 0 });
+        let none = Err(Error::Malformed { what: "neither slot holds an intact image", offset: 0 });
+        let same = Err(Error::Malformed { what: "both slots hold one generation", offset: 0 });
         let wrong = Err(Error::WrongPassword);
         #[rustfmt::skip]
         let expected: [[std::result::Result<(usize, u64), Error>; 7]; 7] = [
@@ -538,7 +538,7 @@ mod tests {
         let elsewhere = sorted(&framed(&sealed(11, 1, &OTHER_SALT)));
         assert_eq!(
             outcome(&image10, &elsewhere, PASSWORD),
-            Err(Error::Corrupt {
+            Err(Error::Malformed {
                 what: "the two slots disagree on the salt or the key derivation",
                 offset: 0,
             })

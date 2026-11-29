@@ -297,6 +297,13 @@ pub(crate) fn validate_custom_name(name: &str) -> Result<()> {
 /// encoded section.
 pub(crate) type Meta = BTreeMap<Tag, BTreeMap<MetaKey, Vec<u8>>>;
 
+/// A locked record, written back verbatim: the account's bytes have no safe
+/// meaning this build honors, so the rewrite copies them unchanged.
+pub(crate) struct LockedRecord<'a> {
+    pub(crate) tag: Tag,
+    pub(crate) raw: &'a [u8; RECORD_LEN],
+}
+
 /// The two figures of a reserved spend stored beside its digest (version 4
 /// and later). Not secret. Both are the plan's inputs to `SpendPlan::new`:
 /// the balance is `LedgerEntry::balance` at plan time, which the node
@@ -335,11 +342,30 @@ pub struct Pending {
 /// [`encode`] refuses it. `archived` is the record's bit 2 (version 5): a
 /// set-aside account that stays watched, refused for sending, and reversible
 /// at any time.
+///
+/// A locked slot (see [`Lock`]) holds the record's bytes verbatim instead of
+/// a rebuilt meaning: `pending`, `settled` and `archived` are empty, and the
+/// rewrite writes `lock`'s bytes back unchanged.
 pub(crate) struct Slot {
-    pub(crate) account: Account,
+    /// `None` only for a locked record whose kind byte is unknown, where no
+    /// account can be built.
+    pub(crate) account: Option<Account>,
     pub(crate) pending: Option<Pending>,
     pub(crate) settled: Option<Pending>,
     pub(crate) archived: bool,
+    pub(crate) lock: Option<Lock>,
+}
+
+/// A locked record: the account's bytes have no safe meaning this build can
+/// honor (an unknown kind, an undefined flags state, a violated spent-index
+/// relation, a figures byte outside 0 and 1), so the account alone is locked.
+/// The record's 195 bytes are kept verbatim and written back unchanged on
+/// every rewrite, so a build that does understand them finds them intact.
+pub(crate) struct Lock {
+    /// What the record says that cannot be honored. Never carries record
+    /// bytes: the raw record rides beside it.
+    pub(crate) reason: &'static str,
+    pub(crate) raw: Box<[u8; RECORD_LEN]>,
 }
 
 /// What the encoder reads per record: the account by reference plus the
@@ -365,6 +391,11 @@ pub(crate) struct Parsed {
     /// Every meta entry the image carried, orphaned tags included. Empty for
     /// version 3 and 4 images, which have no meta section.
     pub(crate) meta: Meta,
+    /// Decoration the version-5 read arm tolerated on open: per tag, what it
+    /// was. All of it is zeroed or rebuilt by the next rewrite, so the
+    /// notice clears on the first commit. Empty for version 3 and 4 images,
+    /// which tolerate nothing.
+    pub(crate) tolerated: Vec<(Tag, &'static str)>,
 }
 
 /// The exact image length for `count` records, or `None` on overflow.
@@ -435,6 +466,7 @@ pub(crate) fn body_len_at(version: u16, count: usize) -> Option<usize> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode(
     records: &[RecordRef<'_>],
+    locked: &[LockedRecord<'_>],
     meta: &Meta,
     generation: u64,
     master: Option<&Secret<SEED_LEN>>,
@@ -443,19 +475,19 @@ pub(crate) fn encode(
     key: &[u8; crypt::KEY_LEN],
     nonce: &[u8; crypt::NONCE_LEN],
 ) -> Result<Zeroizing<Vec<u8>>> {
-    if records.len() > MAX_ACCOUNTS {
+    if records.len() + locked.len() > MAX_ACCOUNTS {
         return Err(Error::Range {
             what: "keystore account count",
             min: 0,
             max: MAX_ACCOUNTS as u64,
-            got: records.len() as u64,
+            got: (records.len() + locked.len()) as u64,
         });
     }
-    let count = u32::try_from(records.len()).map_err(|_| Error::Range {
+    let count = u32::try_from(records.len() + locked.len()).map_err(|_| Error::Range {
         what: "keystore account count",
         min: 0,
         max: u64::from(u32::MAX),
-        got: records.len() as u64,
+        got: (records.len() + locked.len()) as u64,
     })?;
     let meta_len = meta_len(meta);
     if meta_len > MAX_META_SECTION_LEN {
@@ -474,13 +506,13 @@ pub(crate) fn encode(
             got: meta.len() as u64,
         });
     }
-    let len = image_len(records.len())
-        .ok_or(Error::Corrupt {
+    let len = image_len(count as usize)
+        .ok_or(Error::Malformed {
             what: "image length overflow",
             offset: 0,
         })?
         .checked_add(meta_len)
-        .ok_or(Error::Corrupt {
+        .ok_or(Error::Malformed {
             what: "image length overflow",
             offset: 0,
         })?;
@@ -512,11 +544,33 @@ pub(crate) fn encode(
     }
 
     let mut prev: Option<Tag> = None;
+    // Live records and locked records merged in tag order; both lists
+    // arrive sorted, and a shared tag is a writer bug.
+    let mut li = 0usize;
     for r in records {
         let record_offset = image.len();
+        while li < locked.len() && locked[li].tag < r.tag {
+            if let Some(p) = prev {
+                if locked[li].tag <= p {
+                    return Err(Error::Malformed {
+                        what: "records not strictly ascending by tag",
+                        offset: record_offset,
+                    });
+                }
+            }
+            prev = Some(locked[li].tag);
+            image.extend_from_slice(locked[li].raw.as_slice());
+            li += 1;
+        }
+        if li < locked.len() && locked[li].tag == r.tag {
+            return Err(Error::Malformed {
+                what: "records not strictly ascending by tag",
+                offset: record_offset,
+            });
+        }
         if let Some(p) = prev {
             if r.tag <= p {
-                return Err(Error::Corrupt {
+                return Err(Error::Malformed {
                     what: "records not strictly ascending by tag",
                     offset: record_offset,
                 });
@@ -529,7 +583,7 @@ pub(crate) fn encode(
         // balance; `pending` would drop the block the reverted-settle report
         // reads.
         if r.pending.is_some() && r.settled.is_some() {
-            return Err(Error::Corrupt {
+            return Err(Error::Malformed {
                 what: "both an open and a settled reservation in one record",
                 offset: record_offset,
             });
@@ -550,7 +604,7 @@ pub(crate) fn encode(
         // from a sum type and cannot be violated. Same `what` as the parser.
         if let Some(p) = block {
             if p.spent_index.get().checked_add(1) != Some(r.wots_index.get()) {
-                return Err(Error::Corrupt {
+                return Err(Error::Malformed {
                     what: "pending index does not precede wots_index by one",
                     offset: record_offset,
                 });
@@ -621,6 +675,20 @@ pub(crate) fn encode(
             }
         }
     }
+    // Locked records after the last live one.
+    while li < locked.len() {
+        if let Some(p) = prev {
+            if locked[li].tag <= p {
+                return Err(Error::Malformed {
+                    what: "records not strictly ascending by tag",
+                    offset: image.len(),
+                });
+            }
+        }
+        prev = Some(locked[li].tag);
+        image.extend_from_slice(locked[li].raw.as_slice());
+        li += 1;
+    }
     // The meta section, after the records and inside the ciphertext, so
     // names and custom data are encrypted and authenticated exactly like
     // records. Omitted when empty, so a metadata-free body is a version-4
@@ -646,7 +714,7 @@ pub(crate) fn encode(
                 let key_id = match key {
                     MetaKey::Standard(id) => {
                         if *id == 0 {
-                            return Err(Error::Corrupt {
+                            return Err(Error::Malformed {
                                 what: "meta key is 0",
                                 offset: meta_offset,
                             });
@@ -691,7 +759,7 @@ fn debug_len_matches(written: usize, expected: usize) -> Result<()> {
     if written == expected {
         Ok(())
     } else {
-        Err(Error::Corrupt {
+        Err(Error::Malformed {
             what: "encoded length disagrees with the closed formula",
             offset: written,
         })
@@ -713,7 +781,7 @@ impl<'a> Cursor<'a> {
                 self.offset += N;
                 Ok(head)
             }
-            None => Err(Error::Corrupt {
+            None => Err(Error::Malformed {
                 what,
                 offset: self.offset,
             }),
@@ -724,7 +792,7 @@ impl<'a> Cursor<'a> {
     /// closed like [`Cursor::take`] when the body cannot supply it.
     fn take_slice(&mut self, len: usize, what: &'static str) -> Result<&'a [u8]> {
         if self.rest.len() < len {
-            return Err(Error::Corrupt {
+            return Err(Error::Malformed {
                 what,
                 offset: self.offset,
             });
@@ -824,7 +892,7 @@ pub(crate) fn read_header(image: &[u8]) -> Result<Framed<'_>> {
         });
     }
     let Some((body_and_header, tag)) = image.split_last_chunk::<TRAILER_LEN>() else {
-        return Err(Error::Corrupt {
+        return Err(Error::Malformed {
             what: "tag",
             offset: image.len(),
         });
@@ -835,7 +903,7 @@ pub(crate) fn read_header(image: &[u8]) -> Result<Framed<'_>> {
     };
     let magic = c.take::<8>("magic")?;
     if *magic != MAGIC {
-        return Err(Error::Corrupt {
+        return Err(Error::Malformed {
             what: "magic",
             offset: 0,
         });
@@ -871,7 +939,7 @@ pub(crate) fn read_header(image: &[u8]) -> Result<Framed<'_>> {
     debug_len_matches(c.offset, HEADER_LEN)?;
     let (header, ciphertext) = body_and_header.split_at(HEADER_LEN);
     if ciphertext.len() < BODY_HEADER_LEN {
-        return Err(Error::Corrupt {
+        return Err(Error::Malformed {
             what: "ciphertext shorter than a body header",
             offset: HEADER_LEN,
         });
@@ -899,20 +967,20 @@ pub(crate) fn read_header(image: &[u8]) -> Result<Framed<'_>> {
 pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result<Parsed> {
     let f = read_header(image)?;
     let aad: Vec<u8> = f.aad.to_vec();
-    let mut body: Zeroizing<Vec<u8>> = Zeroizing::new(f.ciphertext.to_vec());
+    let mut plaintext: Zeroizing<Vec<u8>> = Zeroizing::new(f.ciphertext.to_vec());
     // One error for a wrong password, a flipped bit and a tampered header;
     // see `crypt::open`.
-    crypt::open(key, &f.header.nonce, &aad, &mut body, f.tag)?;
+    crypt::open(key, &f.header.nonce, &aad, &mut plaintext, f.tag)?;
 
     // The bytes are authenticated from here on. The checks below catch
     // writer bugs and keep one image per state.
     let mut c = Cursor {
-        rest: &body,
+        rest: &plaintext,
         offset: 0,
     };
     let generation = u64::from_le_bytes(*c.take::<8>("generation")?);
     let count = u32::from_le_bytes(*c.take::<4>("count")?);
-    let count = usize::try_from(count).map_err(|_| Error::Corrupt {
+    let count = usize::try_from(count).map_err(|_| Error::Malformed {
         what: "count",
         offset: c.offset,
     })?;
@@ -921,7 +989,7 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
     let master = match master_present {
         0 => {
             if master_bytes.iter().any(|&b| b != 0) {
-                return Err(Error::Corrupt {
+                return Err(Error::Malformed {
                     what: "master seed present flag is 0 with non-zero bytes",
                     offset: c.offset,
                 });
@@ -930,7 +998,7 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
         }
         1 => Some(Secret::new(*master_bytes)),
         _ => {
-            return Err(Error::Corrupt {
+            return Err(Error::Malformed {
                 what: "master seed present flag is not 0 or 1",
                 offset: c.offset,
             })
@@ -950,35 +1018,49 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
     // older two keep their exact check; version 5 checks only the records
     // part here, because the meta section's length is known only once it is
     // parsed.
-    let expected = body_len_at(f.version, count).ok_or(Error::Corrupt {
+    let expected = body_len_at(f.version, count).ok_or(Error::Malformed {
         what: "image length overflow",
         offset: c.offset,
     })?;
     if f.version == VERSION {
-        if body.len() < expected {
-            return Err(Error::Corrupt {
+        if plaintext.len() < expected {
+            return Err(Error::Malformed {
                 what: "image length disagrees with count",
                 offset: c.offset,
             });
         }
-    } else if body.len() != expected {
-        return Err(Error::Corrupt {
+    } else if plaintext.len() != expected {
+        return Err(Error::Malformed {
             what: "image length disagrees with count",
             offset: c.offset,
         });
     }
 
     let mut slots: BTreeMap<Tag, Slot> = BTreeMap::new();
+    let mut tolerated: Vec<(Tag, &'static str)> = Vec::new();
     let mut prev: Option<Tag> = None;
     for _ in 0..count {
         let record_offset = c.offset;
+        let record_len = record_len_at(f.version);
         let tag: Tag = *c.take::<ADDR_TAG_LEN>("tag")?;
         if let Some(p) = prev {
-            if tag <= p {
-                return Err(Error::Corrupt {
+            if tag == p {
+                // One tag names one account; a repeated tag is structure no
+                // read can honor, in any version.
+                return Err(Error::Malformed {
                     what: "records not strictly ascending by tag",
                     offset: record_offset,
                 });
+            }
+            if tag < p {
+                if f.version == VERSION {
+                    tolerated.push((tag, "records were not in tag order (rebuilt on the next write)"));
+                } else {
+                    return Err(Error::Malformed {
+                        what: "records not strictly ascending by tag",
+                        offset: record_offset,
+                    });
+                }
             }
         }
         prev = Some(tag);
@@ -1003,146 +1085,61 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
             Some((flag, reserved_balance, blk_to_live))
         };
 
-        // Canonical rules. Version 5 reads the byte as a flags byte: bits 0
-        // and 1 key the same zero-enforcement and relation rules version 4
-        // keyed on the state byte's values, bit 2 is the archive flag, and
-        // the odd states (0b011, any bit above bit 2) refuse the file --
-        // ticket 04 refines them into per-account locks. Version 3 and 4
-        // read the byte as the state byte, 0, 1 or 2 (2 only in version 4),
-        // exactly as shipped.
-        let figures = match figures_bytes {
-            None => None,
-            Some((0, 0, 0)) => None,
-            Some((0, _, _)) => {
-                return Err(Error::Corrupt {
-                    what: "figures not zero while figures == 0",
-                    offset: record_offset,
-                })
-            }
-            Some((1, reserved_balance, blk_to_live)) => Some(Figures {
-                reserved_balance,
-                blk_to_live,
-            }),
-            Some(_) => {
-                return Err(Error::Corrupt {
-                    what: "figures flag",
-                    offset: record_offset,
-                })
+        // The refusal taxonomy, per version. Version 5: a per-account
+        // meaning failure (an unknown kind, flags 0b011 or a bit above
+        // bit 2, a violated spent-index relation, a figures byte outside
+        // 0 and 1) locks that account alone; its bytes are kept verbatim in
+        // the slot and written back unchanged on every rewrite. Decoration
+        // without meaning (nonzero absent fields, a figures block present
+        // with no open reservation, records out of tag order) is tolerated
+        // on open and zeroed or rebuilt by the next rewrite, with a notice.
+        // Version 3 and 4 keep their shipped whole-file strictness: the
+        // same failures refuse the file, now as `Malformed`.
+        //
+        // The kind and the account come first, so a lock on the flags, the
+        // relation or the figures still carries the account the record
+        // parsed to: the rollback walk repairs such a lock through it. Only
+        // the version-5 arm locks, so only it copies the record's bytes.
+        let lock_slot = |reason: &'static str, account: Option<Account>| -> Slot {
+            let mut raw = Box::new([0u8; RECORD_LEN]);
+            let bytes = &plaintext[record_offset..record_offset + record_len];
+            raw[..bytes.len()].copy_from_slice(bytes);
+            Slot {
+                account,
+                pending: None,
+                settled: None,
+                archived: false,
+                lock: Some(Lock { reason, raw }),
             }
         };
-        let (pending, settled, archived) = if f.version == VERSION {
-            if pending_flag & !0b111 != 0 || pending_flag == 0b011 {
-                return Err(Error::Corrupt {
-                    what: "pending flag",
-                    offset: record_offset,
-                });
-            }
-            let archived = pending_flag & 0b100 != 0;
-            let (pending, settled) = if pending_flag & 0b011 == 0 {
-                if spent_index != 0
-                    || digest != [0u8; 32]
-                    || figures_bytes.is_some_and(|(fl, _, _)| fl != 0)
-                {
-                    return Err(Error::Corrupt {
-                        what: "pending fields not zero while pending == 0",
-                        offset: record_offset,
-                    });
-                }
-                (None, None)
-            } else if pending_flag & 0b011 == 0b001 {
-                if spent_index.checked_add(1) != Some(wots_index.get()) {
-                    return Err(Error::Corrupt {
-                        what: "pending index does not precede wots_index by one",
-                        offset: record_offset,
-                    });
-                }
-                let block = Pending {
-                    spent_index: WotsIndex::from_raw(spent_index),
-                    digest,
-                    figures,
-                };
-                (Some(block), None)
-            } else if pending_flag & 0b011 == 0b010 {
-                if spent_index.checked_add(1) != Some(wots_index.get()) {
-                    return Err(Error::Corrupt {
-                        what: "pending index does not precede wots_index by one",
-                        offset: record_offset,
-                    });
-                }
-                let block = Pending {
-                    spent_index: WotsIndex::from_raw(spent_index),
-                    digest,
-                    figures,
-                };
-                (None, Some(block))
-            } else {
-                // 0b011, refused above; kept as a `Result` arm so the
-                // parser holds no panic path.
-                return Err(Error::Corrupt {
-                    what: "pending flag",
-                    offset: record_offset,
-                });
-            };
-            (pending, settled, archived)
-        } else {
-            let (pending, settled) = match pending_flag {
-                0 => {
-                    if spent_index != 0
-                        || digest != [0u8; 32]
-                        || figures_bytes.is_some_and(|(fl, _, _)| fl != 0)
-                    {
-                        return Err(Error::Corrupt {
-                            what: "pending fields not zero while pending == 0",
-                            offset: record_offset,
-                        });
-                    }
-                    (None, None)
-                }
-                1 | 2 if pending_flag == 1 || f.version != V3_VERSION => {
-                    if spent_index.checked_add(1) != Some(wots_index.get()) {
-                        return Err(Error::Corrupt {
-                            what: "pending index does not precede wots_index by one",
-                            offset: record_offset,
-                        });
-                    }
-                    let block = Pending {
-                        spent_index: WotsIndex::from_raw(spent_index),
-                        digest,
-                        figures,
-                    };
-                    if pending_flag == 1 {
-                        (Some(block), None)
-                    } else {
-                        (None, Some(block))
-                    }
-                }
-                _ => {
-                    return Err(Error::Corrupt {
-                        what: "pending flag",
-                        offset: record_offset,
-                    })
-                }
-            };
-            (pending, settled, false)
+        let live_slot = |account: Account, pending, settled, archived| Slot {
+            account: Some(account),
+            pending,
+            settled,
+            archived,
+            lock: None,
         };
 
+        // The record's kind and its verifying constructor. A kind this
+        // build does not read locks the account in version 5; a derived
+        // record's nonzero absent fields are decoration, tolerated there
+        // and zeroed on the next write.
         let record = match kind {
             KIND_DERIVED => {
-                let (idx, pad) = body.split_first_chunk::<4>().ok_or(Error::Corrupt {
+                let (idx, pad) = body.split_first_chunk::<4>().ok_or(Error::Malformed {
                     what: "body",
                     offset: record_offset,
                 })?;
-                if pad.iter().any(|b| *b != 0) {
-                    return Err(Error::Corrupt {
-                        what: "derived body padding not zero",
-                        offset: record_offset,
-                    });
-                }
-                if first.iter().any(|b| *b != 0) {
-                    return Err(Error::Corrupt {
-                        what: "derived first-key field not zero",
-                        offset: record_offset,
-                    });
+                let decorated = pad.iter().any(|b| *b != 0) || first.iter().any(|b| *b != 0);
+                if decorated {
+                    if f.version == VERSION {
+                        tolerated.push((tag, "a derived record's absent fields are set (zeroed on the next write)"));
+                    } else {
+                        return Err(Error::Malformed {
+                            what: "derived absent fields not zero",
+                            offset: record_offset,
+                        });
+                    }
                 }
                 AccountRecord::Derived {
                     tag,
@@ -1160,10 +1157,14 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
             },
             KIND_SDK => {
                 if first.iter().any(|b| *b != 0) {
-                    return Err(Error::Corrupt {
-                        what: "sdk first-key field not zero",
-                        offset: record_offset,
-                    });
+                    if f.version == VERSION {
+                        tolerated.push((tag, "an SDK record's absent first-key field is set (zeroed on the next write)"));
+                    } else {
+                        return Err(Error::Malformed {
+                            what: "sdk first-key field not zero",
+                            offset: record_offset,
+                        });
+                    }
                 }
                 AccountRecord::Sdk {
                     tag,
@@ -1173,42 +1174,164 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
                 }
             }
             _ => {
-                return Err(Error::Corrupt {
+                if f.version == VERSION {
+                    let slot = lock_slot("the record's kind byte is not one this build reads", None);
+                    slots.insert(tag, slot);
+                    continue;
+                }
+                return Err(Error::Malformed {
                     what: "kind",
                     offset: record_offset,
-                })
+                });
             }
         };
         // The verifying constructor: a record whose stored components or
-        // identity disagree with its root is refused, reported as `Corrupt`
-        // at this record's offset.
-        let account = Account::restore_from_record(record).map_err(|e| match e {
-            Error::FirstAddressNotReproduced => Error::Corrupt {
-                what: "imported record: the root does not reproduce the stored tag",
-                offset: record_offset,
-            },
-            Error::StreamIdNotReproduced => Error::Corrupt {
-                what: "imported record: the root does not reproduce the stored key-stream identity",
-                offset: record_offset,
-            },
-            other => other,
-        })?;
-        slots.insert(
-            tag,
-            Slot {
-                account,
-                pending,
-                settled,
-                archived,
-            },
-        );
+        // identity disagree with its root locks the account in version 5
+        // (the components are that account's own meaning) and refuses the
+        // file, as shipped, in version 3 and 4.
+        let account = match Account::restore_from_record(record) {
+            Ok(account) => account,
+            Err(Error::FirstAddressNotReproduced) if f.version == VERSION => {
+                let slot = lock_slot("the root does not reproduce the stored tag", None);
+                slots.insert(tag, slot);
+                continue;
+            }
+            Err(Error::StreamIdNotReproduced) if f.version == VERSION => {
+                let slot = lock_slot("the root does not reproduce the stored key-stream identity", None);
+                slots.insert(tag, slot);
+                continue;
+            }
+            Err(Error::FirstAddressNotReproduced) => {
+                return Err(Error::Malformed {
+                    what: "imported record: the root does not reproduce the stored tag",
+                    offset: record_offset,
+                })
+            }
+            Err(Error::StreamIdNotReproduced) => {
+                return Err(Error::Malformed {
+                    what: "imported record: the root does not reproduce the stored key-stream identity",
+                    offset: record_offset,
+                })
+            }
+            Err(other) => return Err(other),
+        };
+
+        let figures = match figures_bytes {
+            None => None,
+            Some((0, 0, 0)) => None,
+            Some((0, _, _)) => {
+                if f.version == VERSION {
+                    tolerated.push((tag, "the figures' values are set while the figures byte says 0 (zeroed on the next write)"));
+                    None
+                } else {
+                    return Err(Error::Malformed {
+                        what: "figures not zero while figures == 0",
+                        offset: record_offset,
+                    });
+                }
+            }
+            Some((1, reserved_balance, blk_to_live)) => Some(Figures {
+                reserved_balance,
+                blk_to_live,
+            }),
+            Some(_) => {
+                if f.version == VERSION {
+                    let slot = lock_slot("the figures byte is neither 0 nor 1", Some(account));
+                    slots.insert(tag, slot);
+                    continue;
+                }
+                return Err(Error::Malformed {
+                    what: "figures flag",
+                    offset: record_offset,
+                });
+            }
+        };
+        let (pending, settled, archived) = if f.version == VERSION {
+            if pending_flag & !0b111 != 0 {
+                let slot = lock_slot("the flags byte carries a bit this build does not define", Some(account));
+                slots.insert(tag, slot);
+                continue;
+            }
+            if pending_flag == 0b011 {
+                let slot = lock_slot("the record claims both an open and a settled block", Some(account));
+                slots.insert(tag, slot);
+                continue;
+            }
+            let archived = pending_flag & 0b100 != 0;
+            let (pending, settled) = if pending_flag & 0b011 == 0 {
+                if spent_index != 0 || digest != [0u8; 32] {
+                    tolerated.push((tag, "fields are set while no block is occupied (zeroed on the next write)"));
+                }
+                (None, None)
+            } else if spent_index.checked_add(1) != Some(wots_index.get()) {
+                let slot = lock_slot(
+                    "spent_index + 1 is not wots_index while a block is occupied",
+                    Some(account),
+                );
+                slots.insert(tag, slot);
+                continue;
+            } else {
+                let block = Pending {
+                    spent_index: WotsIndex::from_raw(spent_index),
+                    digest,
+                    figures,
+                };
+                if pending_flag & 0b011 == 0b001 {
+                    (Some(block), None)
+                } else {
+                    (None, Some(block))
+                }
+            };
+            (pending, settled, archived)
+        } else {
+            let (pending, settled) = match pending_flag {
+                0 => {
+                    if spent_index != 0
+                        || digest != [0u8; 32]
+                        || figures_bytes.is_some_and(|(fl, _, _)| fl != 0)
+                    {
+                        return Err(Error::Malformed {
+                            what: "pending fields not zero while pending == 0",
+                            offset: record_offset,
+                        });
+                    }
+                    (None, None)
+                }
+                1 | 2 if pending_flag == 1 || f.version != V3_VERSION => {
+                    if spent_index.checked_add(1) != Some(wots_index.get()) {
+                        return Err(Error::Malformed {
+                            what: "pending index does not precede wots_index by one",
+                            offset: record_offset,
+                        });
+                    }
+                    let block = Pending {
+                        spent_index: WotsIndex::from_raw(spent_index),
+                        digest,
+                        figures,
+                    };
+                    if pending_flag == 1 {
+                        (Some(block), None)
+                    } else {
+                        (None, Some(block))
+                    }
+                }
+                _ => {
+                    return Err(Error::Malformed {
+                        what: "pending flag",
+                        offset: record_offset,
+                    })
+                }
+            };
+            (pending, settled, false)
+        };
+        slots.insert(tag, live_slot(account, pending, settled, archived));
     }
     // Version 5: the meta section follows the records and must consume the
     // body exactly. A version-3 or version-4 body ends at the last record.
     let meta = if f.version == VERSION {
         let meta = parse_meta(&mut c)?;
         if !c.rest.is_empty() {
-            return Err(Error::Corrupt {
+            return Err(Error::Malformed {
                 what: "meta section does not consume the body exactly",
                 offset: c.offset,
             });
@@ -1219,7 +1342,7 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
     };
     if !c.rest.is_empty() {
         // Unreachable given the length checks above; kept as a backstop.
-        return Err(Error::Corrupt {
+        return Err(Error::Malformed {
             what: "trailing bytes",
             offset: c.offset,
         });
@@ -1229,6 +1352,7 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
         slots,
         master,
         meta,
+        tolerated,
     })
 }
 
@@ -1270,7 +1394,7 @@ fn parse_meta(c: &mut Cursor<'_>) -> Result<Meta> {
             let key_id = u16::from_le_bytes(*c.take::<2>("meta section key")?);
             let key = match key_id {
                 0 => {
-                    return Err(Error::Corrupt {
+                    return Err(Error::Malformed {
                         what: "meta key is 0",
                         offset: c.offset,
                     })
@@ -1278,18 +1402,18 @@ fn parse_meta(c: &mut Cursor<'_>) -> Result<Meta> {
                 META_KEY_CUSTOM_BASE..=u16::MAX => {
                     let name_len = (key_id - META_KEY_CUSTOM_BASE) as usize;
                     if name_len == 0 {
-                        return Err(Error::Corrupt {
+                        return Err(Error::Malformed {
                             what: "custom meta key name length is 0",
                             offset: c.offset,
                         });
                     }
                     let name = c.take_slice(name_len, "custom meta key name")?;
-                    let name = core::str::from_utf8(name).map_err(|_| Error::Corrupt {
+                    let name = core::str::from_utf8(name).map_err(|_| Error::Malformed {
                         what: "custom meta key name is not UTF-8",
                         offset: c.offset,
                     })?;
                     validate_custom_name(name).map_err(|e| match e {
-                        Error::InvalidMetaKeyName { .. } => Error::Corrupt {
+                        Error::InvalidMetaKeyName { .. } => Error::Malformed {
                             what: "custom meta key name holds a byte outside printable ASCII",
                             offset: c.offset,
                         },
@@ -1543,6 +1667,7 @@ mod tests {
         let nonce = KAT_NONCE;
         encode(
             records,
+            &[],
             meta,
             generation,
             None,
@@ -2098,7 +2223,8 @@ mod tests {
         let mut roots = 0;
         let mut sdk_records = 0;
         for (tag, slot) in parsed.slots {
-            match slot.account.to_record() {
+            let account = slot.account.expect("both accounts parsed");
+            match account.to_record() {
                 AccountRecord::Imported {
                     root,
                     first_key,
@@ -2150,6 +2276,12 @@ mod tests {
     /// `tests/keystore.rs` opens it end to end.
     const V3_SNAPSHOT: &[u8; 290] = include_bytes!("../../testdata/keystore_v3_snapshot.bin");
 
+    /// The version-4 byte-reproduction pin (`testdata/README.md`): one
+    /// derived record with no block, at the production parameters. The
+    /// version-4 read arm's whole-file refusal rows re-seal it under its own
+    /// key, `v4_pin_key`.
+    const V4_SNAPSHOT: &[u8; 307] = include_bytes!("../../testdata/keystore_v4_snapshot.bin");
+
     /// A version-3 `accounts.mks` with a reservation open, written by a
     /// version-3 encoder at `Kdf::CHEAP_FOR_TESTS` (`testdata/README.md`):
     /// `Keystore::create`, `adopt_master` (`F-address-widths`' master,
@@ -2198,6 +2330,21 @@ mod tests {
     const V5_ARCHIVED_RESERVED_SNAPSHOT: &[u8; 307] =
         include_bytes!("../../testdata/keystore_v5_archived_reserved_snapshot.bin");
 
+    /// A version-5 slot image whose one record has no safe meaning: its
+    /// flags byte is `0b011`, claiming both an open and a settled block. The
+    /// account is at index 1 (advanced), so the rollback walk has a target
+    /// behind it to repair to. 307 bytes, generation 2, sealed under the
+    /// harness's password, salt and cheap parameters (the capture recipe is
+    /// in `testdata/README.md`).
+    const V5_LOCKED_SNAPSHOT: &[u8; 307] =
+        include_bytes!("../../testdata/keystore_v5_locked_snapshot.bin");
+
+    /// [`V5_LOCKED_SNAPSHOT`]'s store with the decoration the version-5 arm
+    /// tolerates instead: a spent_index of 7 while no block is occupied.
+    /// 307 bytes, generation 2.
+    const V5_DECORATION_SNAPSHOT: &[u8; 307] =
+        include_bytes!("../../testdata/keystore_v5_decoration_snapshot.bin");
+
     /// The key the captured v3 reservation was sealed under: the test
     /// harness's password and salt at `CHEAP_FOR_TESTS`. Derived once and
     /// cached. The version-5 captures are sealed under it too.
@@ -2207,6 +2354,23 @@ mod tests {
         KEY.get_or_init(|| {
             crypt::derive_key(b"harness-password-not-for-real-use", &TEST_SALT, Kdf::CHEAP_FOR_TESTS)
                 .expect("derive the captured file's key")
+        })
+    }
+
+    /// The key [`V4_SNAPSHOT`] was sealed under: the pin's own password and
+    /// salt at `Kdf::RECOMMENDED`, the inputs
+    /// `tests/keystore.rs::a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte`
+    /// records. Derived once.
+    fn v4_pin_key() -> &'static Zeroizing<[u8; crypt::KEY_LEN]> {
+        use std::sync::OnceLock;
+        static KEY: OnceLock<Zeroizing<[u8; crypt::KEY_LEN]>> = OnceLock::new();
+        KEY.get_or_init(|| {
+            crypt::derive_key(
+                b"pinned-store-password-not-for-real-use",
+                &[0x3C; crypt::SALT_LEN],
+                Kdf::RECOMMENDED,
+            )
+            .expect("derive the version-4 pin's key")
         })
     }
 
@@ -2343,8 +2507,9 @@ mod tests {
             .slots
             .get(&IMPORTED_TAG)
             .expect("the capture's one account is F-address-widths' master at index 0, tag 05ff..");
-        assert_eq!(slot.account.kind(), AccountKind::Derived);
-        assert_eq!(slot.account.wots_index().get(), 1, "the reservation advanced the index to 1");
+        let account = slot.account.as_ref().expect("the capture's account parsed");
+        assert_eq!(account.kind(), AccountKind::Derived);
+        assert_eq!(account.wots_index().get(), 1, "the reservation advanced the index to 1");
         assert_eq!(
             slot.pending,
             Some(Pending {
@@ -2436,13 +2601,13 @@ mod tests {
         );
 
         // --- Group B: refused by canonicality, reached by re-sealing -------
-
-        // pending == 1 but spent_index does not precede wots_index by one
-        let bad_pending = reseal(good, |p| p[BODY_HEADER_LEN + PENDING_FLAG_OFF] = 1);
-        assert!(matches!(
-            parse_with_key(&bad_pending, test_key()),
-            Err(Error::Corrupt { what: "pending index does not precede wots_index by one", .. })
-        ));
+        //
+        // The version-5 read arm locks a meaning-broken account instead of
+        // refusing the file; those rows moved to
+        // `meaning_broken_records_lock_their_account_and_preserve_the_bytes`.
+        // What still refuses the whole file is structure no read can honor,
+        // now named `Malformed`: the taxonomy's whole-file structural
+        // answer.
 
         // duplicate tag: copy record 1's tag over record 2's
         let dup = reseal(good, |p| {
@@ -2450,14 +2615,7 @@ mod tests {
         });
         assert!(matches!(
             parse_with_key(&dup, test_key()),
-            Err(Error::Corrupt { what: "records not strictly ascending by tag", .. })
-        ));
-
-        // a derived record whose first-key field is not zero
-        let dirty = reseal(good, |p| p[BODY_HEADER_LEN + RECORD_LEN + FIRST_OFF] = 1);
-        assert!(matches!(
-            parse_with_key(&dirty, test_key()),
-            Err(Error::Corrupt { what: "derived first-key field not zero", .. })
+            Err(Error::Malformed { what: "records not strictly ascending by tag", .. })
         ));
 
         // The master-seed flag is 0 but the bytes are not, and a flag
@@ -2465,82 +2623,46 @@ mod tests {
         let dirty_master = reseal(good, |p| p[8 + 4 + 1] = 0xff);
         assert!(matches!(
             parse_with_key(&dirty_master, test_key()),
-            Err(Error::Corrupt { what: "master seed present flag is 0 with non-zero bytes", .. })
+            Err(Error::Malformed { what: "master seed present flag is 0 with non-zero bytes", .. })
         ));
         let bad_flag = reseal(good, |p| p[8 + 4] = 2);
         assert!(matches!(
             parse_with_key(&bad_flag, test_key()),
-            Err(Error::Corrupt { what: "master seed present flag is not 0 or 1", .. })
+            Err(Error::Malformed { what: "master seed present flag is not 0 or 1", .. })
         ));
 
-        // Version 4 fields: the state byte's domain, the settled relation,
-        // the figures flag's domain and zero rule, and the state-0 zero rule
-        // over the figures. Record 1 is at wots_index 0, so rows that must
-        // pass the relation first set it to 1.
-        let bad_state = reseal(good, |p| p[BODY_HEADER_LEN + PENDING_FLAG_OFF] = 3);
-        assert!(
-            matches!(parse_with_key(&bad_state, test_key()), Err(Error::Corrupt { what: "pending flag", .. })),
-            "bad_state: a pending byte of 3 was not refused as an unknown state"
-        );
-        let settled_relation = reseal(good, |p| p[BODY_HEADER_LEN + PENDING_FLAG_OFF] = 2);
-        assert!(
-            matches!(
-                parse_with_key(&settled_relation, test_key()),
-                Err(Error::Corrupt { what: "pending index does not precede wots_index by one", .. })
-            ),
-            "settled_relation: a settled block whose spent_index does not precede wots_index by one \
-             was not refused -- the relation must hold in BOTH occupied states"
-        );
-        let bad_figures = reseal(good, |p| {
-            p[BODY_HEADER_LEN + WOTS_INDEX_OFF] = 1;
-            p[BODY_HEADER_LEN + PENDING_FLAG_OFF] = 1;
-            p[BODY_HEADER_LEN + FIGURES_FLAG_OFF] = 2;
-        });
-        assert!(
-            matches!(parse_with_key(&bad_figures, test_key()), Err(Error::Corrupt { what: "figures flag", .. })),
-            "bad_figures: a figures byte of 2 was not refused"
-        );
-        let zero_flag_balance = reseal(good, |p| {
-            p[BODY_HEADER_LEN + WOTS_INDEX_OFF] = 1;
-            p[BODY_HEADER_LEN + PENDING_FLAG_OFF] = 1;
-            p[BODY_HEADER_LEN + RESERVED_BALANCE_OFF] = 7;
-        });
-        assert!(
-            matches!(
-                parse_with_key(&zero_flag_balance, test_key()),
-                Err(Error::Corrupt { what: "figures not zero while figures == 0", .. })
-            ),
-            "figures_zero_dirty: a reserved balance under figures == 0 was not refused"
-        );
-        let zero_flag_btl = reseal(good, |p| {
-            p[BODY_HEADER_LEN + WOTS_INDEX_OFF] = 1;
-            p[BODY_HEADER_LEN + PENDING_FLAG_OFF] = 1;
-            p[BODY_HEADER_LEN + BTL_OFF] = 7;
-        });
-        assert!(
-            matches!(
-                parse_with_key(&zero_flag_btl, test_key()),
-                Err(Error::Corrupt { what: "figures not zero while figures == 0", .. })
-            ),
-            "figures_zero_dirty: a block-to-live under figures == 0 was not refused"
-        );
-        let figures_without_block = reseal(good, |p| p[BODY_HEADER_LEN + FIGURES_FLAG_OFF] = 1);
-        assert!(
-            matches!(
-                parse_with_key(&figures_without_block, test_key()),
-                Err(Error::Corrupt { what: "pending fields not zero while pending == 0", .. })
-            ),
-            "figures_without_block: a figures flag under pending == 0 was not refused by the \
-             state-0 zero rule"
-        );
         // A version-3 record never has state 2, so the v3 read arm refuses
-        // it. Reached by re-sealing the captured v3 file under its own key.
+        // the file, as shipped, now as `Malformed`. Reached by re-sealing
+        // the captured v3 file under its own key.
         let v3_state_2 = reseal_with(captured_key(), V3_RESERVED_SNAPSHOT, |p| {
             p[BODY_HEADER_LEN + PENDING_FLAG_OFF] = 2
         });
         assert!(
-            matches!(parse_with_key(&v3_state_2, captured_key()), Err(Error::Corrupt { what: "pending flag", .. })),
+            matches!(parse_with_key(&v3_state_2, captured_key()), Err(Error::Malformed { what: "pending flag", .. })),
             "a version-3 image never carries pending state 2, and the v3 read arm accepted one"
+        );
+
+        // The version-4 arm keeps its shipped whole-file strictness: an
+        // undefined state byte and a violated spent-index relation refuse
+        // the file, they do not lock an account. Reached by re-sealing the
+        // version-4 pin under its own key; its record sits at index 0 with
+        // no block, so the relation row breaks the relation alone.
+        let v4_bad_state = reseal_with(v4_pin_key(), V4_SNAPSHOT, |p| {
+            p[BODY_HEADER_LEN + PENDING_FLAG_OFF] = 3
+        });
+        assert!(
+            matches!(parse_with_key(&v4_bad_state, v4_pin_key()), Err(Error::Malformed { what: "pending flag", .. })),
+            "a version-4 image with an undefined state byte did not refuse the file"
+        );
+        let v4_bad_relation = reseal_with(v4_pin_key(), V4_SNAPSHOT, |p| {
+            p[BODY_HEADER_LEN + PENDING_FLAG_OFF] = 1
+        });
+        assert!(
+            matches!(
+                parse_with_key(&v4_bad_relation, v4_pin_key()),
+                Err(Error::Malformed { what: "pending index does not precede wots_index by one", .. })
+            ),
+            "a version-4 image with a violated spent-index relation did not refuse the file"
         );
 
         // --- Group C: every prefix, and one byte too many ------------------
@@ -2556,9 +2678,294 @@ mod tests {
         // Control: the untouched image still parses.
         assert!(parse_with_key(good, test_key()).is_ok(), "the good image stopped parsing");
         println!(
-            "  malformations: 5 refused by the tag as one answer, 12 by canonicality (5 older, 7 \
-             added with version 4 -- one of them the version-3 arm's), {} prefixes",
+            "  malformations: 5 refused by the tag as one answer, 4 whole-file structural \
+             refusals (the rest moved to the lock and tolerance ledgers), {} prefixes",
             good.len()
+        );
+    }
+
+    /// The version-5 read arm's two ledgers, at the byte seam.
+    ///
+    /// * A meaning failure locks exactly its account: flags 0b011, a bit
+    ///   above bit 2, a violated spent-index relation and a figures byte
+    ///   outside 0 and 1 each leave the other account live, the account's
+    ///   record in the slot verbatim, and a reason in the lock. A parse
+    ///   followed by a re-encode under the same fixed salt and nonce is
+    ///   byte-identical: the locked record rides through the rewrite
+    ///   unchanged.
+    /// * Decoration without meaning (fields set while no block is occupied,
+    ///   a figures value under figures == 0, a derived record's nonzero
+    ///   absent fields) is tolerated on open with a `tolerated` entry, and
+    ///   the re-encode writes the clean image: the next rewrite normalizes
+    ///   it.
+    ///
+    /// Not under Miri: the WOTS+ key generations are too slow under the
+    /// interpreter.
+    #[cfg(not(miri))]
+    #[test]
+    fn meaning_broken_records_lock_their_account_and_preserve_the_bytes() {
+        let accts = two_accounts();
+        let base = seal_at(&refs(&accts), 7);
+        let at = |record: usize, off: usize| BODY_HEADER_LEN + record * RECORD_LEN + off;
+
+        // The lock rows, each against record 0 (the imported account, which
+        // sorts first; the derived record at 1 stays live). The relation row
+        // must put wots_index past the block's spent_index first, so only
+        // the relation is broken.
+        type Edit<'a> = &'a dyn Fn(&mut Vec<u8>);
+        let lock_rows: [(&str, Edit); 4] = [
+            (
+                "the record claims both an open and a settled block",
+                &|p: &mut Vec<u8>| p[at(0, PENDING_FLAG_OFF)] = 0b011,
+            ),
+            (
+                "the flags byte carries a bit this build does not define",
+                &|p: &mut Vec<u8>| p[at(0, PENDING_FLAG_OFF)] = 0b1000,
+            ),
+            (
+                "spent_index + 1 is not wots_index while a block is occupied",
+                &|p: &mut Vec<u8>| {
+                    p[at(0, WOTS_INDEX_OFF)] = 2;
+                    p[at(0, PENDING_FLAG_OFF)] = 1;
+                },
+            ),
+            (
+                "the figures byte is neither 0 nor 1",
+                &|p: &mut Vec<u8>| {
+                    p[at(0, PENDING_FLAG_OFF)] = 1;
+                    p[at(0, FIGURES_FLAG_OFF)] = 2;
+                },
+            ),
+        ];
+        for (reason, edit) in lock_rows {
+            let image = reseal(&base, edit);
+            let parsed = parse_with_key(&image, test_key())
+                .unwrap_or_else(|e| panic!("a meaning-broken record refused the file: {e}"));
+            assert!(parsed.tolerated.is_empty(), "a lock row reported tolerance: {:?}", parsed.tolerated);
+            let locked = parsed.slots.get(&IMPORTED_TAG).expect("the locked slot");
+            let lock = locked.lock.as_ref().expect("the meaning failure did not lock its account");
+            assert_eq!(lock.reason, reason, "the lock's reason names what cannot be honored");
+            assert_eq!(
+                locked.account.as_ref().expect("the kind parsed, so the account is present").tag(),
+                IMPORTED_TAG,
+                "the locked slot lost its account"
+            );
+            assert_eq!(locked.pending, None, "a locked slot carries no block meaning");
+            // The other account is untouched and live.
+            let live = parsed.slots.get(&DERIVED_TAG).expect("the other account");
+            assert!(live.lock.is_none(), "a lock spread to another account");
+            // Verbatim round trip: re-encode what the parser holds under the
+            // same fixed salt and nonce.
+            let rerefs: Vec<RecordRef<'_>> = parsed
+                .slots
+                .iter()
+                .filter_map(|(t, s)| {
+                    if s.lock.is_some() {
+                        return None;
+                    }
+                    let account = s.account.as_ref()?;
+                    Some(RecordRef {
+                        tag: *t,
+                        account,
+                        wots_index: account.wots_index(),
+                        pending: s.pending,
+                        settled: s.settled,
+                        archived: s.archived,
+                    })
+                })
+                .collect();
+            let locked_records: Vec<LockedRecord<'_>> = parsed
+                .slots
+                .iter()
+                .filter_map(|(t, s)| {
+                    s.lock.as_ref().map(|lock| LockedRecord {
+                        tag: *t,
+                        raw: &lock.raw,
+                    })
+                })
+                .collect();
+            let resealed = encode(
+                &rerefs,
+                &locked_records,
+                &parsed.meta,
+                parsed.generation,
+                None,
+                Kdf::RECOMMENDED,
+                &TEST_SALT,
+                test_key(),
+                &KAT_NONCE,
+            )
+            .expect("re-encode the locked state");
+            assert_eq!(
+                resealed.as_slice(),
+                image.as_slice(),
+                "the locked record's bytes did not ride through the rewrite verbatim"
+            );
+        }
+
+        // The tolerance rows: decoration without meaning parses to clean
+        // meaning, is reported, and the next rewrite writes the clean image.
+        let tolerance_rows: [Edit; 3] = [
+            // Fields set while no block is occupied.
+            &|p: &mut Vec<u8>| p[at(0, SPENT_OFF)] = 7,
+            // A figures value under figures == 0.
+            &|p: &mut Vec<u8>| p[at(0, RESERVED_BALANCE_OFF)] = 7,
+            // A derived record's nonzero absent field (record 1 is derived).
+            &|p: &mut Vec<u8>| p[at(1, FIRST_OFF)] = 1,
+        ];
+        for edit in tolerance_rows {
+            let image = reseal(&base, edit);
+            let parsed = parse_with_key(&image, test_key())
+                .unwrap_or_else(|e| panic!("tolerated decoration refused the file: {e}"));
+            assert_eq!(parsed.tolerated.len(), 1, "the decoration was not reported: {:?}", parsed.tolerated);
+            assert!(
+                parsed.tolerated.iter().all(|(_, what)| what.contains("zeroed on the next write")),
+                "the tolerance notice does not say what the rewrite does: {:?}",
+                parsed.tolerated
+            );
+            for (tag, slot) in &parsed.slots {
+                assert!(slot.lock.is_none(), "decoration locked {tag:?}");
+            }
+            // The clean rewrite: same generation, records and meta, no
+            // decoration.
+            let rerefs: Vec<RecordRef<'_>> = parsed
+                .slots
+                .iter()
+                .filter_map(|(t, s)| {
+                    s.account.as_ref().map(|account| RecordRef {
+                        tag: *t,
+                        account,
+                        wots_index: account.wots_index(),
+                        pending: s.pending,
+                        settled: s.settled,
+                        archived: s.archived,
+                    })
+                })
+                .collect();
+            let resealed = encode(
+                &rerefs,
+                &[],
+                &parsed.meta,
+                parsed.generation,
+                None,
+                Kdf::RECOMMENDED,
+                &TEST_SALT,
+                test_key(),
+                &KAT_NONCE,
+            )
+            .expect("re-encode the tolerated state");
+            assert_eq!(
+                resealed.as_slice(),
+                base.as_slice(),
+                "the rewrite did not write the clean image over tolerated decoration"
+            );
+        }
+        // An unknown kind: the record's bytes build no account this build
+        // reads, so the lock carries the reason and the verbatim bytes and
+        // no account. The other account stays live, and the record rides
+        // the rewrite verbatim.
+        let unknown = reseal(&base, |p| p[BODY_HEADER_LEN + ADDR_TAG_LEN] = 3);
+        let parsed = parse_with_key(&unknown, test_key())
+            .unwrap_or_else(|e| panic!("an unknown kind refused the file: {e}"));
+        assert!(parsed.tolerated.is_empty(), "an unknown kind reported tolerance: {:?}", parsed.tolerated);
+        let locked = parsed.slots.get(&IMPORTED_TAG).expect("the unknown kind's slot");
+        let lock = locked.lock.as_ref().expect("an unknown kind did not lock its account");
+        assert_eq!(lock.reason, "the record's kind byte is not one this build reads");
+        assert!(locked.account.is_none(), "an unknown kind built an account");
+        assert!(parsed.slots.get(&DERIVED_TAG).expect("the other account").lock.is_none(), "the lock spread");
+        let rerefs: Vec<RecordRef<'_>> = parsed
+            .slots
+            .iter()
+            .filter_map(|(t, s)| {
+                let account = s.account.as_ref()?;
+                Some(RecordRef {
+                    tag: *t,
+                    account,
+                    wots_index: account.wots_index(),
+                    pending: s.pending,
+                    settled: s.settled,
+                    archived: s.archived,
+                })
+            })
+            .collect();
+        let resealed = encode(
+            &rerefs,
+            &[LockedRecord {
+                tag: IMPORTED_TAG,
+                raw: &lock.raw,
+            }],
+            &parsed.meta,
+            parsed.generation,
+            None,
+            Kdf::RECOMMENDED,
+            &TEST_SALT,
+            test_key(),
+            &KAT_NONCE,
+        )
+        .expect("re-encode the unknown-kind lock");
+        assert_eq!(
+            resealed.as_slice(),
+            unknown.as_slice(),
+            "the unknown-kind record's bytes did not ride through the rewrite verbatim"
+        );
+
+        // Records out of tag order: the same two records, swapped. The read
+        // tolerates the order and reports it, and the rewrite rebuilds the
+        // canonical order, so the re-encode is the original image again.
+        let swapped = reseal(&base, |p| {
+            let (a, b) = (BODY_HEADER_LEN, BODY_HEADER_LEN + RECORD_LEN);
+            for i in 0..RECORD_LEN {
+                p.swap(a + i, b + i);
+            }
+        });
+        let parsed = parse_with_key(&swapped, test_key())
+            .unwrap_or_else(|e| panic!("out-of-order records refused the file: {e}"));
+        assert_eq!(
+            parsed.tolerated,
+            vec![(IMPORTED_TAG, "records were not in tag order (rebuilt on the next write)")],
+            "the out-of-order records were not reported, or reported for the wrong record"
+        );
+        for (tag, slot) in &parsed.slots {
+            assert!(slot.lock.is_none(), "out-of-order records locked {tag:?}");
+        }
+        let rerefs: Vec<RecordRef<'_>> = parsed
+            .slots
+            .iter()
+            .filter_map(|(t, s)| {
+                let account = s.account.as_ref()?;
+                Some(RecordRef {
+                    tag: *t,
+                    account,
+                    wots_index: account.wots_index(),
+                    pending: s.pending,
+                    settled: s.settled,
+                    archived: s.archived,
+                })
+            })
+            .collect();
+        let resealed = encode(
+            &rerefs,
+            &[],
+            &parsed.meta,
+            parsed.generation,
+            None,
+            Kdf::RECOMMENDED,
+            &TEST_SALT,
+            test_key(),
+            &KAT_NONCE,
+        )
+        .expect("re-encode the out-of-order state");
+        assert_eq!(
+            resealed.as_slice(),
+            base.as_slice(),
+            "the rewrite did not rebuild the records into tag order"
+        );
+
+        println!(
+            "  locks and tolerance: four meaning failures lock exactly their account and ride \
+             through a rewrite verbatim, an unknown kind locks without an account, three \
+             decorations and out-of-order records are tolerated, reported and normalized by \
+             the next rewrite"
         );
     }
 
@@ -2572,7 +2979,6 @@ mod tests {
     const DIGEST_OFF: usize = SPENT_OFF + 4;
     const FIGURES_FLAG_OFF: usize = DIGEST_OFF + 32;
     const RESERVED_BALANCE_OFF: usize = FIGURES_FLAG_OFF + 1;
-    const BTL_OFF: usize = RESERVED_BALANCE_OFF + 8;
 
     /// Decrypts an image, passes its plaintext to `edit`, and re-seals it, so
     /// a test can reach the canonicality checks behind the AEAD.
@@ -2648,7 +3054,7 @@ mod tests {
         let at_cap = vec![0u8; MAX_IMAGE_LEN];
         let verdict = read_header(&at_cap).err();
         assert!(
-            matches!(verdict, Some(Error::Corrupt { what: "magic", offset: 0 })),
+            matches!(verdict, Some(Error::Malformed { what: "magic", offset: 0 })),
             "a buffer of exactly MAX_IMAGE_LEN bytes did not get past read_header's length gate \
              to the magic check: {verdict:?}. The gate refuses the cap's own image"
         );
@@ -2720,8 +3126,9 @@ mod tests {
             .slots
             .get(tag)
             .expect("the record is in the parsed state");
+        let account = slot.account.as_ref().expect("the account parsed");
         assert_eq!(
-            slot.account.wots_index().get(),
+            account.wots_index().get(),
             1,
             "wots_index did not round-trip beside a reservation"
         );
@@ -2790,11 +3197,11 @@ mod tests {
                     settled,
                     archived: false,
                 }];
-                let err = encode(&bad, &Meta::new(), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
+                let err = encode(&bad, &[], &Meta::new(), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
                 assert!(
                     matches!(
                         err,
-                        Some(Error::Corrupt {
+                        Some(Error::Malformed {
                             what: "pending index does not precede wots_index by one",
                             ..
                         })
@@ -2855,11 +3262,11 @@ mod tests {
                 archived: false,
             }]
         };
-        let err = encode(&record(Some(block), Some(block)), &Meta::new(), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
+        let err = encode(&record(Some(block), Some(block)), &[], &Meta::new(), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
         assert!(
             matches!(
                 err,
-                Some(Error::Corrupt {
+                Some(Error::Malformed {
                     what: "both an open and a settled reservation in one record",
                     ..
                 })
@@ -2870,7 +3277,7 @@ mod tests {
         );
         // Controls: either half alone seals and reads back.
         for (what, pending, settled) in [("open", Some(block), None), ("settled", None, Some(block))] {
-            let image = encode(&record(pending, settled), &Meta::new(), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE)
+            let image = encode(&record(pending, settled), &[], &Meta::new(), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE)
                 .unwrap_or_else(|e| panic!("the {what} half alone did not seal: {e}"));
             let parsed = parse_with_key(&image, test_key()).unwrap_or_else(|e| panic!("the {what} half alone did not parse: {e}"));
             let slot = parsed.slots.get(tag).expect("in the parsed state");
@@ -2948,18 +3355,22 @@ mod tests {
         assert!(!slot.archived, "0b001 parsed as archived");
         assert_eq!((slot.pending, slot.settled), (Some(block), None), "0b001 did not decode as version 4 does");
 
-        // The odd states refuse the file: 0b011 claims both blocks, and any
-        // bit above bit 2 is a state this build does not define.
+        // The odd states are locks now (the taxonomy: a meaning failure
+        // locks its account, ticket 04): 0b011 claims both blocks, and any
+        // bit above bit 2 is a state this build does not define. Each opens
+        // with the account locked, its bytes verbatim.
         let good = seal_at_with(&record(false, None, None), &Meta::new(), 3);
         let at = BODY_HEADER_LEN + PENDING_FLAG_OFF;
         for flags in [0b011u8, 0b1000, 0b1001, 0b1111] {
             let odd = reseal(&good, |p| p[at] = flags);
+            let parsed = parse_with_key(&odd, test_key())
+                .unwrap_or_else(|e| panic!("flags {flags:#05b} refused the file: {e}"));
+            let slot = parsed.slots.get(tag).expect("the locked slot");
+            let lock = slot.lock.as_ref().expect("flags {flags:#05b} did not lock the account");
             assert!(
-                matches!(
-                    parse_with_key(&odd, test_key()),
-                    Err(Error::Corrupt { what: "pending flag", .. })
-                ),
-                "flags {flags:#05b} was not refused as an unknown state"
+                lock.reason.contains("flags byte") || lock.reason.contains("both an open"),
+                "flags {flags:#05b} locked the account for the wrong reason: {}",
+                lock.reason
             );
         }
 
@@ -3078,7 +3489,7 @@ mod tests {
         assert!(
             matches!(
                 parse_with_key(&long, test_key()),
-                Err(Error::Corrupt { what: "meta section does not consume the body exactly", .. })
+                Err(Error::Malformed { what: "meta section does not consume the body exactly", .. })
             ),
             "a meta section one byte short of the body was not refused"
         );
@@ -3092,7 +3503,7 @@ mod tests {
         assert!(
             matches!(
                 parse_with_key(&short, test_key()),
-                Err(Error::Corrupt { what: "meta section value", .. })
+                Err(Error::Malformed { what: "meta section value", .. })
             ),
             "a meta value longer than the body was not refused"
         );
@@ -3102,7 +3513,7 @@ mod tests {
         assert!(
             matches!(
                 parse_with_key(&empty, test_key()),
-                Err(Error::Corrupt { what: "meta section tag", .. })
+                Err(Error::Malformed { what: "meta section tag", .. })
             ),
             "a meta account count with no frames behind it was not refused"
         );
@@ -3115,7 +3526,7 @@ mod tests {
         assert!(
             matches!(
                 parse_with_key(&zero, test_key()),
-                Err(Error::Corrupt { what: "meta key is 0", .. })
+                Err(Error::Malformed { what: "meta key is 0", .. })
             ),
             "a meta key of 0 was not refused"
         );
@@ -3128,7 +3539,7 @@ mod tests {
         assert!(
             matches!(
                 parse_with_key(&over, test_key()),
-                Err(Error::Corrupt { what: "meta section value", .. })
+                Err(Error::Malformed { what: "meta section value", .. })
             ),
             "a value length of 65535 with a 5-byte value behind it was not refused"
         );
@@ -3269,17 +3680,21 @@ mod tests {
         let rerefs: Vec<RecordRef<'_>> = canonical
             .slots
             .iter()
-            .map(|(tag, slot)| RecordRef {
-                tag: *tag,
-                account: &slot.account,
-                wots_index: slot.account.wots_index(),
-                pending: slot.pending,
-                settled: slot.settled,
-                archived: slot.archived,
+            .filter_map(|(tag, slot)| {
+                let account = slot.account.as_ref()?;
+                Some(RecordRef {
+                    tag: *tag,
+                    account,
+                    wots_index: account.wots_index(),
+                    pending: slot.pending,
+                    settled: slot.settled,
+                    archived: slot.archived,
+                })
             })
             .collect();
         let resealed = encode(
             &rerefs,
+            &[],
             &canonical.meta,
             canonical.generation,
             None,
@@ -3347,6 +3762,7 @@ mod tests {
         assert_eq!(meta_len(&over), MAX_META_SECTION_LEN + 1, "the over-cap map is not one byte over");
         let encoded = encode(
             &refs(&accts),
+            &[],
             &over,
             7,
             None,
@@ -3402,6 +3818,13 @@ mod tests {
     /// * `keystore_v5_archived_reserved_snapshot.bin`: the same store with
     ///   an open reservation and the account archived; generation 4, no
     ///   meta section, and the record's flags byte 0b101.
+    /// * `keystore_v5_locked_snapshot.bin`: the same store recipe with the
+    ///   account advanced to index 1 and its record's flags byte edited to
+    ///   0b011 behind the AEAD; generation 2. The account is locked for
+    ///   that meaning failure and its bytes ride verbatim.
+    /// * `keystore_v5_decoration_snapshot.bin`: the same store recipe with
+    ///   a spent_index of 7 while no block is occupied, edited behind the
+    ///   AEAD; generation 2. The arm tolerates and reports it.
     ///
     /// Each is parsed with the captured key, the harness's password and
     /// salt at `CHEAP_FOR_TESTS` -- the same derivation `captured_key` does
@@ -3419,8 +3842,9 @@ mod tests {
         assert_eq!(parsed.generation, 2, "create, adopt, add: two commits after the empty image");
         assert_eq!(parsed.slots.len(), 1);
         let slot = parsed.slots.get(&IMPORTED_TAG).expect("the capture's one account is F-address-widths' master at index 0");
-        assert_eq!(slot.account.kind(), AccountKind::Derived);
-        assert_eq!(slot.account.wots_index().get(), 0, "the account sits at position 0");
+        let account = slot.account.as_ref().expect("the capture's account parsed");
+        assert_eq!(account.kind(), AccountKind::Derived);
+        assert_eq!(account.wots_index().get(), 0, "the account sits at position 0");
         assert_eq!((slot.pending, slot.settled), (None, None), "the bare capture carries no reservation");
         assert!(parsed.meta.is_empty(), "the bare capture carries a meta section");
 
@@ -3532,16 +3956,42 @@ mod tests {
         assert_eq!(pending.digest, [0xD1; 32], "the captured reservation's digest is not the capture recipe's");
         assert_eq!(pending.figures.map(|f| f.reserved_balance), Some(5_000_000), "the captured reservation's figures are not the capture recipe's");
 
+        // The locked capture: the record claims both blocks, so the account
+        // is locked with that reason and its bytes ride in the lock.
+        assert_eq!(u16::from_le_bytes([V5_LOCKED_SNAPSHOT[8], V5_LOCKED_SNAPSHOT[9]]), VERSION, "the locked capture is not version 5");
+        assert_eq!(V5_LOCKED_SNAPSHOT.len(), 307, "the locked capture is not a one-record image");
+        let parsed = parse_with_key(V5_LOCKED_SNAPSHOT, captured_key()).expect("the locked capture did not open");
+        assert_eq!(parsed.generation, 2, "create, adopt, add: two commits after the empty image");
+        assert!(parsed.tolerated.is_empty(), "the locked capture reported tolerance");
+        let slot = parsed.slots.get(&IMPORTED_TAG).expect("the locked capture's slot");
+        let lock = slot.lock.as_ref().expect("the locked capture's account is not locked");
+        assert_eq!(lock.reason, "the record claims both an open and a settled block");
+        let account = slot.account.as_ref().expect("the kind parsed, so the account is present");
+        assert_eq!(account.wots_index().get(), 1, "the locked capture's account is not at index 1");
+        // The decoration capture: the spent_index is set while no block is
+        // occupied; the arm tolerates it, reports it, and keeps the record's
+        // clean meaning.
+        assert_eq!(u16::from_le_bytes([V5_DECORATION_SNAPSHOT[8], V5_DECORATION_SNAPSHOT[9]]), VERSION, "the decoration capture is not version 5");
+        let parsed = parse_with_key(V5_DECORATION_SNAPSHOT, captured_key()).expect("the decoration capture did not open");
+        assert_eq!(parsed.tolerated.len(), 1, "the decoration was not reported");
+        assert!(parsed.tolerated.iter().all(|(tag, _)| *tag == IMPORTED_TAG), "the decoration notice names the wrong tag");
+        let slot = parsed.slots.get(&IMPORTED_TAG).expect("the decoration capture's slot");
+        assert!(slot.lock.is_none(), "decoration locked the account");
+        assert_eq!(slot.pending, None, "decoration became a block");
+        assert_eq!(parsed.slots.get(&IMPORTED_TAG).map(|s| s.account.as_ref().expect("live").wots_index().get()), Some(1), "the decoration capture's index changed");
+
         println!(
             "  v5 captures: {} bytes with no meta section, {} with one name, {} with one name and \
              three custom keys, {} archived under a name (flags 0b100), {} archived with an open \
-             reservation (flags 0b101), each parsed under the captured key with the table row's \
-             generation, record and entries",
+             reservation (flags 0b101), {} locked (0b011), {} decorated, each parsed under the \
+             captured key with the table row's generation, record and entries",
             V5_SNAPSHOT.len(),
             V5_NAMED_SNAPSHOT.len(),
             V5_CUSTOM_KEYS_SNAPSHOT.len(),
             V5_ARCHIVED_SNAPSHOT.len(),
-            V5_ARCHIVED_RESERVED_SNAPSHOT.len()
+            V5_ARCHIVED_RESERVED_SNAPSHOT.len(),
+            V5_LOCKED_SNAPSHOT.len(),
+            V5_DECORATION_SNAPSHOT.len()
         );
     }
 }

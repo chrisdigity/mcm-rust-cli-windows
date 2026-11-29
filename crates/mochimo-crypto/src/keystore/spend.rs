@@ -100,7 +100,7 @@ impl<M: Medium> Keystore<M> {
     pub fn address_at(&self, tag: &Tag, position: WotsIndex, access: &KeyAccess<'_>) -> Result<Address> {
         let (_, slots, _) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
-        Ok(self.key_at(slots, slot, position, access)?.address(tag))
+        Ok(self.key_at(slots, slot, tag, position, access)?.address(tag))
     }
 
     /// The addresses a spend from `tag` is built for. Refuses an unknown
@@ -115,10 +115,11 @@ impl<M: Medium> Keystore<M> {
                 spent_index: p.spent_index.get(),
             });
         }
-        let position = slot.account.wots_index();
+        let account = Self::slot_account(slot, tag)?;
+        let position = account.wots_index();
         let next = position.advanced()?;
-        let source = self.key_at(slots, slot, position, access)?.address(tag);
-        let change = self.key_at(slots, slot, next, access)?.address(tag);
+        let source = self.key_at(slots, slot, tag, position, access)?.address(tag);
+        let change = self.key_at(slots, slot, tag, next, access)?.address(tag);
         Ok(SpendAddresses {
             tag: *tag,
             position,

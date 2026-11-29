@@ -3025,3 +3025,103 @@ fn archiving_an_account_with_an_open_reservation_composes_and_the_reservation_st
     assert!(view.settled.is_some(), "the unarchive dropped the retained settled block");
 }
 
+
+/// A meaning-broken record locks exactly its account: the store opens, the
+/// lock's structured answer names the reason, the record-changing operations
+/// refuse with `UnexpectedState`, archiving refuses, read-only paths and
+/// metadata writes work, another account operates normally, and the locked
+/// record rides every commit verbatim until the rollback walk repairs it and
+/// lifts the lock (`testdata/README.md` has the capture recipe).
+#[test]
+fn a_locked_account_refuses_record_writes_takes_metadata_and_the_rollback_walk_repairs_it() {
+    const V5_LOCKED: &[u8] = include_bytes!("../testdata/keystore_v5_locked_snapshot.bin");
+    const REASON: &str = "the record claims both an open and a settled block";
+    let dir = ScratchDir::new("locked-account");
+    drop(Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}")));
+    write_snapshot(&dir, V5_LOCKED);
+    let mut ks = Keystore::open(dir.path(), &keystore_harness::unlock()).unwrap_or_else(|e| panic!("{e}"));
+
+    // The lock's structured answer, and the read-only paths.
+    assert_eq!(
+        ks.locks().unwrap_or_else(|e| panic!("{e}")),
+        vec![(IMPORTED_TAG, REASON)],
+        "the lock accessor did not name the broken account and its reason"
+    );
+    let view = ks.view(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert_eq!(view.wots_index, pos(1), "the locked account's view lost its index");
+    assert_eq!((view.pending, view.settled), (None, None), "a locked view carries block meaning");
+    assert!(!ks.archived(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")), "the locked account answered archived");
+
+    // Record-changing operations refuse with the lock's own error; nothing
+    // is written.
+    assert_eq!(
+        ks.persist_advance(&IMPORTED_TAG, &DIGEST, FIGURES).err(),
+        Some(Error::UnexpectedState { tag: IMPORTED_TAG, reason: REASON }),
+        "a reservation was opened on a locked account"
+    );
+    assert!(matches!(
+        ks.set_archived(&IMPORTED_TAG, true),
+        Err(Error::UnexpectedState { .. })
+    ));
+    assert_eq!(ks.generation().unwrap_or_else(|e| panic!("{e}")), 2, "a refused write committed");
+
+    // Metadata writes work on the locked account.
+    let _durable = ks.set_display_name(&IMPORTED_TAG, b"repairing").unwrap_or_else(|e| panic!("{e}"));
+
+    // Another account operates normally, beside the locked one: position 1
+    // of the store's own master, which position 0's capture left free.
+    let b = Account::derive(&Secret::new(IMPORTED_MASTER), 1);
+    let tag_b = b.tag();
+    ks.add(b).unwrap_or_else(|e| panic!("{e}"));
+    let _r = ks.persist_advance(&tag_b, &DIGEST, FIGURES).unwrap_or_else(|e| panic!("{e}"));
+
+    // The locked record rides the commits verbatim: it is still locked, for
+    // the same reason, after a reopen.
+    drop(ks);
+    let mut ks = reopen("locked account", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.locks().unwrap_or_else(|e| panic!("{e}")), vec![(IMPORTED_TAG, REASON)]);
+
+    // The rollback walk repairs to the chain-confirmed index and lifts the
+    // lock.
+    let index = ks.persist_rollback_to(&IMPORTED_TAG, pos(0)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(index, pos(0), "the repair did not land on the confirmed index");
+    assert!(ks.locks().unwrap_or_else(|e| panic!("{e}")).is_empty(), "the repair did not lift the lock");
+    let view = ks.view(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert_eq!(view.wots_index, pos(0), "the repaired account is not at the confirmed index");
+    let _r = ks
+        .persist_advance(&IMPORTED_TAG, &DIGEST, FIGURES)
+        .unwrap_or_else(|e| panic!("the repaired account still refuses sends: {e}"));
+}
+
+/// The decoration the version-5 arm tolerates on open is reported through
+/// the structured accessor, the record's meaning stays clean, and the next
+/// write normalizes it so the notice clears (`testdata/README.md` has the
+/// capture recipe).
+#[test]
+fn tolerated_decoration_is_reported_and_normalized_by_the_next_write() {
+    const V5_DECORATION: &[u8] = include_bytes!("../testdata/keystore_v5_decoration_snapshot.bin");
+    let dir = ScratchDir::new("tolerated-decoration");
+    drop(Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}")));
+    write_snapshot(&dir, V5_DECORATION);
+    let mut ks = Keystore::open(dir.path(), &keystore_harness::unlock()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.tolerated().unwrap_or_else(|e| panic!("{e}")),
+        vec![(IMPORTED_TAG, "fields are set while no block is occupied (zeroed on the next write)")],
+        "the tolerated decoration was not reported"
+    );
+    assert!(ks.locks().unwrap_or_else(|e| panic!("{e}")).is_empty(), "decoration locked the account");
+    let view = ks.view(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert_eq!(view.wots_index, pos(1), "the decorated account's meaning changed");
+
+    // A commit normalizes: the notice clears and the store still opens.
+    let _durable = ks.set_display_name(&IMPORTED_TAG, b"clean").unwrap_or_else(|e| panic!("{e}"));
+    assert!(ks.tolerated().unwrap_or_else(|e| panic!("{e}")).is_empty(), "the notice ran after the rewrite");
+    drop(ks);
+    let ks = reopen("tolerated decoration", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert!(ks.tolerated().unwrap_or_else(|e| panic!("{e}")).is_empty(), "the decoration came back from disk");
+    assert_eq!(
+        ks.view(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone")).wots_index,
+        pos(1),
+        "the rewrite changed the account's index"
+    );
+}

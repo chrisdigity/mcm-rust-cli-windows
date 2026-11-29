@@ -74,15 +74,32 @@ pub enum Error {
         op: &'static str,
         kind: std::io::ErrorKind,
     },
-    /// The snapshot did not parse. `offset` is where the parser stopped; no
-    /// snapshot bytes are included, since they may be key material.
-    Corrupt {
+    /// The snapshot's structure is not an image this build reads. `offset`
+    /// is where the parser stopped; no snapshot bytes are included, since
+    /// they may be key material.
+    ///
+    /// The refusal taxonomy's whole-file structural answer (ADR 0001): the
+    /// bytes may have been written by a key holder, so this is a writer bug
+    /// or a hand edit, never damage. A failed checksum is a different answer
+    /// entirely: [`Error::WrongPassword`], which is the one response an AEAD
+    /// can give and the only whole-wallet damage this format can name.
+    Malformed {
         what: &'static str,
         offset: usize,
     },
+    /// One account's record has no safe meaning: an unknown kind, an
+    /// undefined flags state, a violated spent-index relation, or a figures
+    /// byte outside 0 and 1. The account alone is locked -- read-only paths
+    /// and metadata writes work on it, the rollback walk repairs it -- and
+    /// the rest of the wallet operates normally. `reason` names what the
+    /// record says that cannot be honored; no record bytes are included.
+    UnexpectedState {
+        tag: crate::addr::Tag,
+        reason: &'static str,
+    },
     /// A snapshot format version (or KDF id) this build does not read.
-    /// Distinct from `Corrupt` so a newer file reports "upgrade", not
-    /// "damaged".
+    /// Refused before any decryption, so a newer file reports "upgrade",
+    /// never a structural refusal.
     ///
     /// `first_account` is the first record's tag and kind, read from the
     /// cleartext bytes 22..42 and 42 of a version-1 or version-2 image whose
@@ -532,9 +549,22 @@ impl fmt::Display for Error {
             Error::InteriorNul => f.write_str("base58 input contains an interior NUL"),
             Error::NotAscii => f.write_str("base58 input is not ASCII"),
             Error::Io { op, kind } => write!(f, "keystore {op}: {kind:?}"),
-            Error::Corrupt { what, offset } => {
-                write!(f, "keystore snapshot corrupt: {what} at byte offset {offset}")
+            Error::Malformed { what, offset } => {
+                write!(
+                    f,
+                    "keystore snapshot malformed: {what} at byte offset {offset}. This is a \
+                     structural refusal, not damage: the bytes were not interpreted past this \
+                     point, and a failed checksum would have been answered as the password's \
+                     refusal instead"
+                )
             }
+            Error::UnexpectedState { tag, reason } => write!(
+                f,
+                "the account 0x{} is locked: {reason}. Its record is preserved exactly as \
+                 written, every other account works, and read-only paths and metadata edits \
+                 stay open for it; the rollback walk repairs it and lifts the lock",
+                tag.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            ),
             Error::UnsupportedVersion { got, supported, first_account } => {
                 // `read_header` produces this variant for an unknown version
                 // (`supported == format::VERSION`) and for an unknown KDF id

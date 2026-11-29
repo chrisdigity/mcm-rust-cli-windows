@@ -208,7 +208,7 @@ const VERSION: argon2::Version = argon2::Version::V0x13;
 ///
 /// [`Error::Range`] for out-of-range parameters, secret, associated data or
 /// output length; [`Error::Io`] with `OutOfMemory` if the block buffer cannot
-/// be allocated; [`Error::Corrupt`] if hashing fails.
+/// be allocated; [`Error::Malformed`] if hashing fails.
 pub(crate) fn argon2id_v13(
     kdf: Kdf,
     secret: &[u8],
@@ -261,7 +261,7 @@ pub(crate) fn argon2id_v13(
     })?;
     hasher
         .hash_password_into_with_memory(password, salt, out, &mut blocks)
-        .map_err(|_| Error::Corrupt {
+        .map_err(|_| Error::Malformed {
             what: "key derivation",
             offset: 0,
         })
@@ -325,7 +325,7 @@ pub(crate) fn seal(
     let cipher = chacha20poly1305::ChaCha20Poly1305::new(key.into());
     let tag = cipher
         .encrypt_in_place_detached(nonce.into(), aad, plaintext)
-        .map_err(|_| Error::Corrupt {
+        .map_err(|_| Error::Malformed {
             what: "keystore encryption",
             offset: 0,
         })?;

@@ -152,8 +152,9 @@ impl<M: Medium> Keystore<M> {
     pub fn resign_reserved(&self, tag: &Tag, access: &KeyAccess<'_>) -> Result<SpendSignature> {
         let (_, slots, _) = self.live()?;
         let slot: &Slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
+        Self::slot_account(slot, tag)?;
         let pending = slot.pending.ok_or(Error::NothingPending)?;
-        let key = self.key_at(slots, slot, pending.spent_index, access)?;
+        let key = self.key_at(slots, slot, tag, pending.spent_index, access)?;
         let mut working = key.adrs();
         let signature = wots::sign(&pending.digest, key.secret(), key.pub_seed(), &mut working);
         Ok(SpendSignature {
@@ -192,13 +193,23 @@ impl<M: Medium> Keystore<M> {
         })
     }
 
+    /// The slot's account, or the lock's refusal for a record whose kind
+    /// byte is unknown: there is no account to key from.
+    pub(super) fn slot_account<'a>(slot: &'a Slot, tag: &crate::addr::Tag) -> Result<&'a crate::account::Account> {
+        slot.account.as_ref().ok_or(Error::UnexpectedState {
+            tag: *tag,
+            reason: "the record's kind byte is not one this build reads",
+        })
+    }
+
     /// Runs the receipt checks and returns the key at the reserved position.
     fn resolve(&self, digest: &[u8; 32], receipt: &AdvanceReceipt, access: &KeyAccess<'_>) -> Result<(WotsIndex, WotsKey)> {
         let (_, slots, _) = self.live()?;
         // (a) the receipt names an account this store holds.
         let slot: &Slot = slots.get(&receipt.tag()).ok_or(Error::NoSuchAccount)?;
+        let account = Self::slot_account(slot, &receipt.tag())?;
         // (b) it names the store's live index; an older receipt is stale.
-        let stored = slot.account.wots_index();
+        let stored = account.wots_index();
         if stored != receipt.index() {
             return Err(Error::StaleReceipt {
                 attested: receipt.index().get(),
@@ -220,7 +231,7 @@ impl<M: Medium> Keystore<M> {
             return Err(Error::DigestMismatch);
         }
         // (e), (f), (f'), (g): the key, by kind.
-        let key = self.key_at(slots, slot, spent_index, access)?;
+        let key = self.key_at(slots, slot, &receipt.tag(), spent_index, access)?;
         Ok((spent_index, key))
     }
 
@@ -235,10 +246,12 @@ impl<M: Medium> Keystore<M> {
         &self,
         slots: &std::collections::BTreeMap<crate::addr::Tag, Slot>,
         slot: &Slot,
+        tag: &crate::addr::Tag,
         position: WotsIndex,
         access: &KeyAccess<'_>,
     ) -> Result<WotsKey> {
-        let key = match (slot.account.key_material(), access) {
+        let account = Self::slot_account(slot, tag)?;
+        let key = match (account.key_material(), access) {
             (KeyMaterial::Derived { .. }, KeyAccess::StoredRoot) => {
                 return Err(Error::KeyAccessMismatch {
                     kind: AccountKind::Derived,
@@ -264,7 +277,7 @@ impl<M: Medium> Keystore<M> {
             ) => {
                 // (f) the master derives this account's tag at its index.
                 let derived = derive::derive_account(master, *account_index);
-                if derived.tag() != slot.account.tag() {
+                if derived.tag() != account.tag() {
                     return Err(Error::DerivedTagNotReproduced {
                         account_index: *account_index,
                     });
@@ -309,7 +322,7 @@ impl<M: Medium> Keystore<M> {
         &'s self,
         slots: &'s std::collections::BTreeMap<crate::addr::Tag, Slot>,
     ) -> impl Iterator<Item = &'s Secret<SEED_LEN>> + 's {
-        slots.values().filter_map(|s| match s.account.key_material() {
+        slots.values().filter_map(|s| match s.account.as_ref()?.key_material() {
             KeyMaterial::Imported { root, .. } | KeyMaterial::Sdk { root, .. } => Some(root.secret()),
             KeyMaterial::Derived { .. } => None,
         })

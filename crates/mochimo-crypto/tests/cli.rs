@@ -22,7 +22,7 @@ mod chain;
 #[path = "support/extension_export.rs"]
 mod extension_export;
 
-use chain::{addr_at, hexs, master, Chain, ChainState, TAG};
+use chain::{addr_at, hexs, master, pos, Chain, ChainState, TAG};
 use keystore_harness::{reopen, ScratchDir};
 use mochimo_crypto::account::Account;
 use mochimo_crypto::cli::args::{self, Command, Spend, SpendTo};
@@ -1812,6 +1812,80 @@ fn balance_hides_archived_accounts_shows_them_on_the_flag_and_force_appears_thos
 {}", r.text);
     assert!(!r.text.contains("are not listed"), "the count line ran with nothing hidden:
 {}", r.text);
+}
+
+/// The notice line at the top of a page: a locked account is named with its
+/// reason on `balance` and on `status`, the page's own content still renders
+/// below it, and the account's row is on the listing. The store is the
+/// captured locked one (`testdata/README.md` has the recipe): its one
+/// account claims both reservation blocks, so it is locked and everything
+/// read-only keeps working.
+#[test]
+fn the_notice_line_names_a_locked_account_with_its_reason_on_balance_and_status() {
+    const V5_LOCKED: &[u8] = include_bytes!("../testdata/keystore_v5_locked_snapshot.bin");
+    let dir = ScratchDir::new("cli-notice-locked");
+    drop(Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}")));
+    dir.write_snapshot(V5_LOCKED);
+    // The locked account sits at index 1; the chain answers there, so the
+    // pages are the ordinary ones and the notice rides on top.
+    let make_chain = || Chain::new(&[(TAG, ChainState::At(addr_at(1), 9))]);
+
+    let ks = Keystore::open(dir.path(), &keystore_harness::unlock()).unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(make_chain()), &Command::Balance { show_archived: false });
+    assert_eq!(r.code, Code::Ok, "balance refused on a locked account:
+{}", r.text);
+    assert_says(&r, "NOTICES:", "the notice line");
+    assert_says(&r, "LOCKED", "the locked tag's marker");
+    assert_says(&r, &tag_destination(), "the locked account named by its destination");
+    assert_says(&r, "the record claims both an open and a settled block", "the lock's own reason");
+    assert_says(&r, "`rollback`", "the repair named in the notice");
+    assert_says(&r, "9 nanoMCM", "the locked account's row is still listed");
+
+    let ks = Keystore::open(dir.path(), &keystore_harness::unlock()).unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(make_chain()), &Command::Status { tag: TAG, scan_to: None });
+    assert_eq!(r.code, Code::Ok, "status refused on a locked account:
+{}", r.text);
+    assert_says(&r, "NOTICES:", "the notice line");
+    assert_says(&r, "LOCKED", "the locked tag's marker");
+    assert_says(&r, "the record claims both an open and a settled block", "the lock's own reason");
+    assert_says(&r, "in sync", "the status page's own answer");
+}
+
+/// A reverted settle on an archived account is named in the notice line:
+/// the money came back while the account is set aside, so the page the
+/// operator is looking at says so. The store is built through the keystore
+/// API: account 0 is archived after its spend settled, account 1 reconciles
+/// cleanly so the wallet opens, and the chain holds account 0 at the spent
+/// key's address, which is exactly the settled block's index -- a reverted
+/// settle, and a divergence the notice covers.
+#[test]
+fn the_notice_line_names_a_reverted_settle_on_an_archived_account() {
+    let dir = ScratchDir::new("cli-notice-reverted");
+    let m = master();
+    let mut ks = Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
+    let _durable = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
+    ks.add(Account::derive(&m, 0)).unwrap_or_else(|e| panic!("{e}"));
+    let b = Account::derive(&m, 1);
+    let tag_b = b.tag();
+    ks.add(b).unwrap_or_else(|e| panic!("{e}"));
+    let figures = Figures { reserved_balance: 5_000_000, blk_to_live: 0 };
+    let _r = ks.persist_advance(&TAG, &[0xD1; 32], figures).unwrap_or_else(|e| panic!("{e}"));
+    ks.persist_settled(&TAG).unwrap_or_else(|e| panic!("{e}"));
+    let _durable = ks.set_archived(&TAG, true).unwrap_or_else(|e| panic!("{e}"));
+    drop(ks);
+    // The chain: the archived account back at the spent key's address (the
+    // settle was reverted), the healthy account in sync at its position 0.
+    let addr_b = mochimo_crypto::recon::derived_address_at(&m, 1, pos(0));
+    let chain = Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000)), (tag_b, ChainState::At(addr_b, 7))]);
+
+    let ks = Keystore::open(dir.path(), &keystore_harness::unlock()).unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(chain), &Command::Balance { show_archived: false });
+    assert_eq!(r.code, Code::Ok, "balance refused with one diverged account:
+{}", r.text);
+    assert_says(&r, "NOTICES:", "the notice line");
+    assert_says(&r, "REVERTED SETTLE", "the reverted settle's marker");
+    assert_says(&r, &tag_destination(), "the archived account named by its destination");
+    assert_says(&r, "spend was returned by the chain", "what the notice says happened");
 }
 
 /// The recovery commands refuse an awaiting account with the calm named

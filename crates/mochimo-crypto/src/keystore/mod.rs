@@ -185,6 +185,7 @@ use zeroize::Zeroizing;
 
 use crate::account::{Account, AccountKind, AccountRecord, AdvanceReceipt, WotsIndex};
 use crate::addr::Tag;
+use crate::consts::ADDR_TAG_LEN;
 use crate::consts::SEED_LEN;
 use crate::error::{Error, Result};
 use crate::secret::Secret;
@@ -195,7 +196,12 @@ pub use medium::{Call, Disk, Instrumented, Medium};
 pub use sign::{KeyAccess, SpendSignature};
 pub use spend::SpendAddresses;
 
-use format::{Meta, RecordRef, Slot};
+use format::{LockedRecord, Meta, RecordRef, Slot};
+
+/// A record's stream-identity offset: `tag[20] | kind u8 | body[32] |
+/// first[64]`, then the stream. Used only to read a locked record's
+/// identity from its verbatim bytes.
+const STREAM_ID_OFF: usize = 20 + 1 + 32 + 64;
 #[cfg(windows)]
 use medium::SLOT1_NAME;
 use medium::{SNAPSHOT_NAME, TEMP_NAME};
@@ -291,6 +297,9 @@ enum State {
         /// the slots because it is keyed by tag but never overlaps a
         /// record's bytes.
         meta: Meta,
+        /// The decoration the last open tolerated, per tag. Cleared by the
+        /// next commit, which normalizes all of it.
+        tolerated: Vec<(Tag, &'static str)>,
     },
     Poisoned(Error),
 }
@@ -501,7 +510,7 @@ pub fn newest_image(dir: &Path, password: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     };
     match newest {
         slots::Content::Image(image) | slots::Content::Other(image) => Ok(image),
-        _ => Err(Error::Corrupt {
+        _ => Err(Error::Malformed {
             what: "neither slot holds an intact image",
             offset: 0,
         }),
@@ -589,6 +598,7 @@ impl<M: Medium> Keystore<M> {
                 generation: 0,
                 slots: BTreeMap::new(),
                 meta: Meta::new(),
+                tolerated: Vec::new(),
             },
             master: None,
             crypto: StoreCrypto {
@@ -602,7 +612,7 @@ impl<M: Medium> Keystore<M> {
             #[cfg(windows)]
             slots: Slots::fresh(),
         };
-        let image = ks.seal(&[], &Meta::new(), 0)?;
+        let image = ks.seal(&[], &[], &Meta::new(), 0)?;
         // Flush `dir`'s entry in its parent before the first commit, whether
         // or not this call created `dir`. A failure refuses `create`. On
         // Windows the medium's `fsync_parent` flushes nothing, as Win32
@@ -662,7 +672,7 @@ impl<M: Medium> Keystore<M> {
         let mut extra = [0u8; 1];
         let n = file.read(&mut extra).map_err(io("read snapshot"))?;
         if n != 0 {
-            return Err(Error::Corrupt {
+            return Err(Error::Malformed {
                 what: "snapshot grew while being read",
                 offset: len,
             });
@@ -691,6 +701,7 @@ impl<M: Medium> Keystore<M> {
                 generation: parsed.generation,
                 slots: parsed.slots,
                 meta: parsed.meta,
+                tolerated: parsed.tolerated,
             },
             master: parsed.master,
             crypto: StoreCrypto {
@@ -777,6 +788,7 @@ impl<M: Medium> Keystore<M> {
                 generation: taken.parsed.generation,
                 slots: taken.parsed.slots,
                 meta: taken.parsed.meta,
+                tolerated: taken.parsed.tolerated,
             },
             master: taken.parsed.master,
             crypto: StoreCrypto {
@@ -814,12 +826,14 @@ impl<M: Medium> Keystore<M> {
     fn seal(
         &self,
         records: &[RecordRef<'_>],
+        locked: &[format::LockedRecord<'_>],
         meta: &Meta,
         generation: u64,
     ) -> Result<Zeroizing<Vec<u8>>> {
         let nonce = crypt::nonce_for(&self.crypto.nonce_seed, generation);
         format::encode(
             records,
+            locked,
             meta,
             generation,
             self.master.as_ref(),
@@ -830,12 +844,28 @@ impl<M: Medium> Keystore<M> {
         )
     }
 
+    /// Build the record lists from `slots` and seal them, with the usual
+    /// override and extra-account channels.
+    fn seal_slots(
+        &self,
+        slots: &BTreeMap<Tag, Slot>,
+        over: Option<Over<'_>>,
+        repair: Option<&Tag>,
+        extra: Option<(&Account, Tag)>,
+        meta: &Meta,
+        generation: u64,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let (records, locked) = Self::records_and_locked(slots, over, repair, extra);
+        self.seal(&records, &locked, meta, generation)
+    }
+
     fn live(&self) -> Result<(u64, &BTreeMap<Tag, Slot>, &Meta)> {
         match &self.state {
             State::Live {
                 generation,
                 slots,
                 meta,
+                ..
             } => Ok((*generation, slots, meta)),
             State::Poisoned(first) => Err(Error::Poisoned {
                 first: Box::new(first.clone()),
@@ -849,6 +879,7 @@ impl<M: Medium> Keystore<M> {
                 generation,
                 slots,
                 meta,
+                ..
             } => Ok((generation, slots, meta)),
             State::Poisoned(first) => Err(Error::Poisoned {
                 first: Box::new(first.clone()),
@@ -868,6 +899,12 @@ impl<M: Medium> Keystore<M> {
         let Some(slot) = slots.get(tag) else {
             return Ok(None);
         };
+        // A locked record whose kind this build does not read has no account
+        // view: the notice line names it, and its bytes are preserved
+        // verbatim until a build that reads the kind repairs it.
+        let Some(account) = slot.account.as_ref() else {
+            return Ok(None);
+        };
         let key = MetaKey::Standard(format::META_KEY_DISPLAY_NAME);
         let name = match meta.get(tag).and_then(|entries| entries.get(&key)) {
             None => None,
@@ -875,14 +912,48 @@ impl<M: Medium> Keystore<M> {
         };
         Ok(Some(AccountView {
             tag: *tag,
-            kind: slot.account.kind(),
-            wots_index: slot.account.wots_index(),
-            account_index: slot.account.account_index(),
+            kind: account.kind(),
+            wots_index: account.wots_index(),
+            account_index: account.account_index(),
             pending: slot.pending,
             settled: slot.settled,
             name,
             archived: slot.archived,
         }))
+    }
+
+    /// The tags locked for meaning failures, with each lock's reason: the
+    /// structured accessor the notice line renders. A locked account is
+    /// still listed by [`Self::tags`] and accepts metadata writes; the
+    /// record-changing operations refuse with [`Error::UnexpectedState`]
+    /// carrying the same reason.
+    ///
+    /// # Errors
+    ///
+    /// The store's own read refusals.
+    pub fn locks(&self) -> Result<Vec<(Tag, &'static str)>> {
+        let (_, slots, _) = self.live()?;
+        Ok(slots
+            .iter()
+            .filter_map(|(tag, slot)| slot.lock.as_ref().map(|lock| (*tag, lock.reason)))
+            .collect())
+    }
+
+    /// The decoration the last open tolerated, with the tag it rides on:
+    /// nonzero absent fields, a figures block with no open reservation, or
+    /// records out of tag order. All of it is zeroed or rebuilt by the next
+    /// rewrite, so this list clears on the first commit.
+    ///
+    /// # Errors
+    ///
+    /// The store's own read refusals.
+    pub fn tolerated(&self) -> Result<Vec<(Tag, &'static str)>> {
+        match &self.state {
+            State::Live { tolerated, .. } => Ok(tolerated.clone()),
+            State::Poisoned(first) => Err(Error::Poisoned {
+                first: Box::new(first.clone()),
+            }),
+        }
     }
 
     /// The format version this handle opened, once a commit under this
@@ -902,7 +973,18 @@ impl<M: Medium> Keystore<M> {
     pub fn stream_id(&self, tag: &Tag) -> Result<crate::account::StreamId> {
         let (_, slots, _) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
-        Ok(Self::stored_stream_id(&slot.account))
+        match slot.account.as_ref() {
+            Some(account) => Ok(Self::stored_stream_id(account)),
+            None => {
+                // A locked record's stream identity is read from its
+                // verbatim bytes, so a divergence report can still name it.
+                let lock = slot.lock.as_ref().ok_or(Error::NoSuchAccount)?;
+                let raw = &lock.raw[STREAM_ID_OFF..STREAM_ID_OFF + ADDR_TAG_LEN];
+                let mut id = [0u8; ADDR_TAG_LEN];
+                id.copy_from_slice(raw);
+                Ok(crate::account::StreamId::from_bytes(id))
+            }
+        }
     }
 
     /// The master seed this store holds, if any. `Wallet::open` and
@@ -933,10 +1015,11 @@ impl<M: Medium> Keystore<M> {
             max: u64::MAX,
             got: u64::MAX,
         })?;
-        let records = Self::records_with(slots, None, None);
+        let (records, locked) = Self::records_and_locked(slots, None, None, None);
         let nonce = crypt::nonce_for(&self.crypto.nonce_seed, next_gen);
         let image = format::encode(
             &records,
+            &locked,
             meta,
             next_gen,
             Some(master),
@@ -1005,6 +1088,12 @@ impl<M: Medium> Keystore<M> {
                 // Every image this handle seals is `format::VERSION`, so an
                 // older store is upgraded by its first commit.
                 self.on_disk_version = format::VERSION;
+                // A commit rewrites the whole image, so every tolerated
+                // decoration is normalized in the same write and its notice
+                // clears.
+                if let State::Live { tolerated, .. } = &mut self.state {
+                    tolerated.clear();
+                }
                 Ok(Durable(()))
             }
             Err(e) => {
@@ -1047,41 +1136,81 @@ impl<M: Medium> Keystore<M> {
     /// Build the record list for an image: the current slots, optionally with
     /// one record's index and both reservation blocks overridden and one
     /// extra account appended, sorted by tag. Slots the override does not
-    /// name keep their own `pending` and `settled`.
-    fn records_with<'a>(
+    /// name keep their own `pending` and `settled`. A locked slot's record is
+    /// written back verbatim (`LockedRecord`), except the tag `repair` names,
+    /// which the rollback walk rebuilds from its account with the override's
+    /// values.
+    fn records_and_locked<'a>(
         slots: &'a BTreeMap<Tag, Slot>,
         over: Option<Over<'_>>,
+        repair: Option<&Tag>,
         extra: Option<(&'a Account, Tag)>,
-    ) -> Vec<RecordRef<'a>> {
-        let mut out: Vec<RecordRef<'a>> = slots
-            .iter()
-            .map(|(tag, slot)| {
-                let (wots_index, pending, settled, archived) = match &over {
-                    Some(o) if o.tag == tag => (
-                        o.wots_index,
-                        o.pending,
-                        o.settled,
-                        o.archived.unwrap_or(slot.archived),
-                    ),
-                    _ => (
-                        slot.account.wots_index(),
-                        slot.pending,
-                        slot.settled,
-                        slot.archived,
-                    ),
-                };
-                RecordRef {
-                    tag: *tag,
-                    account: &slot.account,
-                    wots_index,
-                    pending,
-                    settled,
-                    archived,
+    ) -> (Vec<RecordRef<'a>>, Vec<LockedRecord<'a>>) {
+        let mut records: Vec<RecordRef<'a>> = Vec::with_capacity(slots.len());
+        let mut locked: Vec<LockedRecord<'a>> = Vec::with_capacity(slots.len());
+        for (tag, slot) in slots {
+            match (&slot.account, &slot.lock) {
+                (Some(account), None) => {
+                    let (wots_index, pending, settled, archived) = match &over {
+                        Some(o) if o.tag == tag => (
+                            o.wots_index,
+                            o.pending,
+                            o.settled,
+                            o.archived.unwrap_or(slot.archived),
+                        ),
+                        _ => (
+                            account.wots_index(),
+                            slot.pending,
+                            slot.settled,
+                            slot.archived,
+                        ),
+                    };
+                    records.push(RecordRef {
+                        tag: *tag,
+                        account,
+                        wots_index,
+                        pending,
+                        settled,
+                        archived,
+                    });
                 }
-            })
-            .collect();
+                (_, Some(lock)) => {
+                    if repair == Some(tag) {
+                        if let Some(account) = &slot.account {
+                            let (wots_index, pending, settled, archived) = match &over {
+                                Some(o) if o.tag == tag => (
+                                    o.wots_index,
+                                    o.pending,
+                                    o.settled,
+                                    o.archived.unwrap_or(false),
+                                ),
+                                _ => (account.wots_index(), None, None, false),
+                            };
+                            records.push(RecordRef {
+                                tag: *tag,
+                                account,
+                                wots_index,
+                                pending,
+                                settled,
+                                archived,
+                            });
+                            continue;
+                        }
+                    }
+                    locked.push(LockedRecord {
+                        tag: *tag,
+                        raw: &lock.raw,
+                    });
+                }
+                (None, None) => {
+                    // Unrepresentable by construction: a slot holds an
+                    // account unless it is locked. The store cannot write
+                    // such a slot, so it is excluded from the image.
+                }
+            }
+        }
         if let Some((account, tag)) = extra {
-            out.push(RecordRef {
+            records.push(RecordRef {
                 tag,
                 account,
                 wots_index: account.wots_index(),
@@ -1089,9 +1218,9 @@ impl<M: Medium> Keystore<M> {
                 settled: None,
                 archived: false,
             });
-            out.sort_by_key(|r| r.tag);
+            records.sort_by_key(|r| r.tag);
         }
-        out
+        (records, locked)
     }
 
     /// Add an account and make it durable. Insert-only. Returns no receipt:
@@ -1134,7 +1263,7 @@ impl<M: Medium> Keystore<M> {
         let incoming = self.recomputed_stream_id(&account)?;
         if slots
             .values()
-            .any(|s| Self::stored_stream_id(&s.account) == incoming)
+            .any(|s| s.account.as_ref().map(|a| Self::stored_stream_id(a)) == Some(incoming))
         {
             return Err(Error::Exists { what: "key stream" });
         }
@@ -1144,17 +1273,18 @@ impl<M: Medium> Keystore<M> {
             max: u64::MAX - 1,
             got: generation,
         })?;
-        let image = self.seal(&Self::records_with(slots, None, Some((&account, tag))), meta, next_gen)?;
+        let image = self.seal_slots(slots, None, None, Some((&account, tag)), meta, next_gen)?;
         let _durable: Durable = self.commit(&image)?;
         let (g, slots, _) = self.live_mut()?;
         *g = next_gen;
         slots.insert(
             tag,
             Slot {
-                account,
+                account: Some(account),
                 pending: None,
                 settled: None,
                 archived: false,
+                lock: None,
             },
         );
         Ok(())
@@ -1220,12 +1350,18 @@ impl<M: Medium> Keystore<M> {
         if slot.archived {
             return Err(Error::AccountArchived { tag: *tag });
         }
+        if let Some(lock) = &slot.lock {
+            return Err(Error::UnexpectedState {
+                tag: *tag,
+                reason: lock.reason,
+            });
+        }
         if let Some(p) = slot.pending {
             return Err(Error::PendingUnresolved {
                 spent_index: p.spent_index.get(),
             });
         }
-        let current = slot.account.wots_index();
+        let current = slot.account.as_ref().ok_or(Error::NoSuchAccount)?.wots_index();
         let next = current.advanced()?;
         let pending = Some(Pending {
             spent_index: current,
@@ -1246,12 +1382,18 @@ impl<M: Medium> Keystore<M> {
     pub fn persist_advance_to(&mut self, tag: &Tag, target: WotsIndex) -> Result<AdvanceReceipt> {
         let (generation, slots, _) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
+        if let Some(lock) = &slot.lock {
+            return Err(Error::UnexpectedState {
+                tag: *tag,
+                reason: lock.reason,
+            });
+        }
         if let Some(p) = slot.pending {
             return Err(Error::PendingUnresolved {
                 spent_index: p.spent_index.get(),
             });
         }
-        let stored = slot.account.wots_index();
+        let stored = slot.account.as_ref().ok_or(Error::NoSuchAccount)?.wots_index();
         if target.get() <= stored.get() {
             return Err(Error::Range {
                 what: "wots index for tag",
@@ -1267,19 +1409,42 @@ impl<M: Medium> Keystore<M> {
     /// acknowledged rollback). Clears a retained settled block, as
     /// `persist_advance_to` does. Returns the index now stored.
     ///
+    /// This is the locked account's designated repair: a meaning-broken
+    /// record whose kind this build reads is rebuilt from the account at the
+    /// chain-confirmed index, the blocks cleared and the lock lifted. A
+    /// record whose kind is unknown cannot be rebuilt by this build and is
+    /// refused with its lock's reason; its bytes stay verbatim.
+    ///
     /// # Errors
     ///
     /// `Error::Range` unless `target` is strictly behind;
-    /// `Error::PendingUnresolved` while a reservation is open.
+    /// `Error::PendingUnresolved` while a reservation is open;
+    /// `Error::UnexpectedState` for a locked account this build cannot
+    /// rebuild.
     pub fn persist_rollback_to(&mut self, tag: &Tag, target: WotsIndex) -> Result<WotsIndex> {
         let (generation, slots, _) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
+        if slot.lock.is_some() {
+            if slot.account.is_none() {
+                return Err(Error::UnexpectedState {
+                    tag: *tag,
+                    reason: "the record's kind byte is not one this build reads, so this build \
+                             cannot rebuild it; its bytes are preserved until a build that \
+                             reads the kind repairs it",
+                });
+            }
+            // The repair: the walk below rebuilds the record from the
+            // account at `target` and lifts the lock.
+            return self
+                .repair_rollback_committed(tag, generation, target)
+                .map(|receipt| receipt.index());
+        }
         if let Some(p) = slot.pending {
             return Err(Error::PendingUnresolved {
                 spent_index: p.spent_index.get(),
             });
         }
-        let stored = slot.account.wots_index();
+        let stored = slot.account.as_ref().ok_or(Error::NoSuchAccount)?.wots_index();
         if target.get() >= stored.get() {
             return Err(Error::Range {
                 what: "wots index for tag",
@@ -1290,6 +1455,64 @@ impl<M: Medium> Keystore<M> {
         }
         self.advance_committed(tag, generation, target, None, None, Account::rollback_to)
             .map(|receipt| receipt.index())
+    }
+
+    /// The rollback walk over a locked account: one commit that rebuilds the
+    /// record from the account at `target` with both blocks cleared and
+    /// writes every other locked record verbatim, then lifts the lock in
+    /// memory.
+    fn repair_rollback_committed(
+        &mut self,
+        tag: &Tag,
+        generation: u64,
+        target: WotsIndex,
+    ) -> Result<AdvanceReceipt> {
+        let next_gen = generation.checked_add(1).ok_or(Error::Range {
+            what: "keystore generation",
+            min: 0,
+            max: u64::MAX - 1,
+            got: generation,
+        })?;
+        let image = self.seal_slots(
+            {
+                let (_, slots, _) = self.live()?;
+                slots
+            },
+            Some(Over {
+                tag,
+                wots_index: target,
+                pending: None,
+                settled: None,
+                archived: Some(false),
+            }),
+            Some(tag),
+            None,
+            {
+                let (_, _, meta) = self.live()?;
+                meta
+            },
+            next_gen,
+        )?;
+        let durable = self.commit(&image)?;
+        let applied = (|| -> Result<AdvanceReceipt> {
+            let (g, slots, _) = self.live_mut()?;
+            *g = next_gen;
+            let slot = slots.get_mut(tag).ok_or(Error::NoSuchAccount)?;
+            match slot.account.as_mut() {
+                Some(account) => Account::rollback_to(account, target)?,
+                None => {
+                    return Err(Error::UnexpectedState {
+                        tag: *tag,
+                        reason: "the record's kind byte is not one this build reads",
+                    })
+                }
+            }
+            slot.pending = None;
+            slot.settled = None;
+            slot.lock = None;
+            Ok(AdvanceReceipt::attesting(*tag, target, durable))
+        })();
+        self.poison_on(applied)
     }
 
     /// One commit that moves the index and sets both reservation blocks to
@@ -1312,12 +1535,11 @@ impl<M: Medium> Keystore<M> {
         })?;
         let image = {
             let (_, slots, meta) = self.live()?;
-            self.seal(
-                &Self::records_with(
-                    slots,
-                    Some(Over { tag, wots_index: next, pending, settled, archived: None }),
-                    None,
-                ),
+            self.seal_slots(
+                slots,
+                Some(Over { tag, wots_index: next, pending, settled, archived: None }),
+                None,
+                None,
                 meta,
                 next_gen,
             )?
@@ -1331,7 +1553,7 @@ impl<M: Medium> Keystore<M> {
             let (g, slots, _) = self.live_mut()?;
             *g = next_gen;
             let slot = slots.get_mut(tag).ok_or(Error::NoSuchAccount)?;
-            apply(&mut slot.account, next)?;
+            apply(slot.account.as_mut().ok_or(Error::NoSuchAccount)?, next)?;
             slot.pending = pending;
             slot.settled = settled;
             Ok(AdvanceReceipt::attesting(*tag, next, durable))
@@ -1366,20 +1588,25 @@ impl<M: Medium> Keystore<M> {
     pub fn persist_settled(&mut self, tag: &Tag) -> Result<()> {
         let (generation, slots, meta) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
+        if let Some(lock) = &slot.lock {
+            return Err(Error::UnexpectedState {
+                tag: *tag,
+                reason: lock.reason,
+            });
+        }
         let block = slot.pending.ok_or(Error::NothingPending)?;
-        let index = slot.account.wots_index();
+        let index = slot.account.as_ref().ok_or(Error::NoSuchAccount)?.wots_index();
         let next_gen = generation.checked_add(1).ok_or(Error::Range {
             what: "keystore generation",
             min: 0,
             max: u64::MAX - 1,
             got: generation,
         })?;
-        let image = self.seal(
-            &Self::records_with(
-                slots,
-                Some(Over { tag, wots_index: index, pending: None, settled: Some(block), archived: None }),
-                None,
-            ),
+        let image = self.seal_slots(
+            slots,
+            Some(Over { tag, wots_index: index, pending: None, settled: Some(block), archived: None }),
+            None,
+            None,
             meta,
             next_gen,
         )?;
@@ -1416,24 +1643,32 @@ impl<M: Medium> Keystore<M> {
     pub fn set_archived(&mut self, tag: &Tag, archived: bool) -> Result<Durable> {
         let (generation, slots, meta) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
+        if let Some(lock) = &slot.lock {
+            // Archiving writes the record's bit 2, and a locked record's
+            // bytes are preserved verbatim: the repair walk lifts the lock
+            // first.
+            return Err(Error::UnexpectedState {
+                tag: *tag,
+                reason: lock.reason,
+            });
+        }
         let next_gen = generation.checked_add(1).ok_or(Error::Range {
             what: "keystore generation",
             min: 0,
             max: u64::MAX - 1,
             got: generation,
         })?;
-        let image = self.seal(
-            &Self::records_with(
-                slots,
-                Some(Over {
-                    tag,
-                    wots_index: slot.account.wots_index(),
-                    pending: slot.pending,
-                    settled: slot.settled,
-                    archived: Some(archived),
-                }),
-                None,
-            ),
+        let image = self.seal_slots(
+            slots,
+            Some(Over {
+                tag,
+                wots_index: slot.account.as_ref().ok_or(Error::NoSuchAccount)?.wots_index(),
+                pending: slot.pending,
+                settled: slot.settled,
+                archived: Some(archived),
+            }),
+            None,
+            None,
             meta,
             next_gen,
         )?;
@@ -1539,7 +1774,7 @@ impl<M: Medium> Keystore<M> {
         let image = {
             let mut next = meta.clone();
             next.entry(*tag).or_default().insert(key.clone(), value.clone());
-            self.seal(&Self::records_with(slots, None, None), &next, next_gen)?
+            self.seal_slots(slots, None, None, None, &next, next_gen)?
         };
         let durable = self.commit(&image)?;
         let applied = (|| -> Result<()> {
@@ -1573,7 +1808,7 @@ impl<M: Medium> Keystore<M> {
                     next.remove(tag);
                 }
             }
-            self.seal(&Self::records_with(slots, None, None), &next, next_gen)?
+            self.seal_slots(slots, None, None, None, &next, next_gen)?
         };
         let durable = self.commit(&image)?;
         let applied = (|| -> Result<()> {
@@ -1662,7 +1897,12 @@ impl<M: Medium> Keystore<M> {
     /// released when the handle drops.
     pub fn into_records(self) -> Result<Vec<AccountRecord>> {
         match self.state {
-            State::Live { slots, .. } => Ok(slots.into_values().map(|s| s.account.to_record()).collect()),
+            State::Live { slots, .. } => Ok(
+                slots
+                    .into_values()
+                    .filter_map(|s| s.account.map(|a| a.to_record()))
+                    .collect(),
+            ),
             State::Poisoned(first) => Err(Error::Poisoned {
                 first: Box::new(first),
             }),

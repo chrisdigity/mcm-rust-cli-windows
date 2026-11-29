@@ -54,7 +54,7 @@ use crate::wallet::Wallet;
 use crate::{Error, Result, Secret};
 
 use args::{Command, Spend};
-use outcome::{AccountLine, Decided, MempoolRow, Outcome};
+use outcome::{AccountLine, Decided, MempoolRow, Outcome, StoreNotice};
 use reconcile::Direction;
 
 /// The process exit code. A refusal is never `0`.
@@ -713,9 +713,35 @@ fn cmd_balance<M: Medium, T: Transport>(w: &Wallet<M, T>, show_archived: bool) -
             archived,
         });
     }
+    // The notice line's facts: locked accounts with reasons, tolerated
+    // decoration, and archived accounts whose settle the chain reverted.
+    let mut notices: Vec<StoreNotice> = Vec::new();
+    match w.store().locks() {
+        Ok(locks) => {
+            for (tag, reason) in locks {
+                notices.push(StoreNotice::Locked { tag, reason });
+            }
+        }
+        Err(e) => return Outcome::Failed(e),
+    }
+    match w.store().tolerated() {
+        Ok(tolerated) => {
+            for (tag, what) in tolerated {
+                notices.push(StoreNotice::Tolerated { tag, what });
+            }
+        }
+        Err(e) => return Outcome::Failed(e),
+    }
+    for d in w.diverged() {
+        let reverted = matches!(d, Divergence::IndexMismatch { reverted_settle: Some(_), .. });
+        if reverted && w.store().archived(&d.tag()) == Ok(true) {
+            notices.push(StoreNotice::RevertedSettle { tag: d.tag() });
+        }
+    }
     Outcome::Balance {
         accounts,
         awaiting: w.awaiting_balance().to_vec(),
+        notices,
         show_archived,
         names: names::Names::from_map(by_tag),
     }
@@ -943,7 +969,29 @@ fn cmd_status<M: Medium, T: Transport>(
             }
         }
     }
-    status_outcome(tag, compared)
+    // The store-wide notices ride the OK page: locked accounts with reasons
+    // and tolerated decoration, named once at the top.
+    let mut notices: Vec<StoreNotice> = Vec::new();
+    match store.locks() {
+        Ok(locks) => {
+            for (t, reason) in locks {
+                notices.push(StoreNotice::Locked { tag: t, reason });
+            }
+        }
+        Err(e) => return Outcome::Failed(e),
+    }
+    match store.tolerated() {
+        Ok(tolerated) => {
+            for (t, what) in tolerated {
+                notices.push(StoreNotice::Tolerated { tag: t, what });
+            }
+        }
+        Err(e) => return Outcome::Failed(e),
+    }
+    match status_outcome(tag, compared) {
+        Outcome::Status { tag, status, .. } => Outcome::Status { tag, status, notices },
+        other => other,
+    }
 }
 
 /// The `status` outcome for a [`reconcile::account_status`] result, public
@@ -957,7 +1005,11 @@ fn cmd_status<M: Medium, T: Transport>(
 /// [`Outcome::StatusRefused`].
 pub fn status_outcome(tag: &Tag, compared: core::result::Result<AccountStatus, Divergence>) -> Outcome {
     match compared {
-        Ok(status) => Outcome::Status { tag: *tag, status },
+        Ok(status) => Outcome::Status {
+            tag: *tag,
+            status,
+            notices: Vec::new(),
+        },
         Err(Divergence::CannotReconcile {
             cause: Error::NoSuchAccount,
             ..

@@ -11,8 +11,8 @@
 //! store's format-version change from where the store was open.
 
 use super::outcome::{
-    AccountLine, Decided, Outcome, Shipped, StakeInfoPage, StakingContext, StakingRefusal, StakingShipped, Upgraded,
-    ValidatorShipped,
+    AccountLine, Decided, Outcome, Shipped, StakeInfoPage, StakingContext, StakingRefusal, StakingShipped, StoreNotice,
+    Upgraded, ValidatorShipped,
 };
 use super::{
     cannot_render, destination, hex_bytes, no_such_account, reservation_lines, state_of, Code,
@@ -38,10 +38,11 @@ fn upgrade(upgraded: Upgraded) -> String {
 fn balance(
     accounts: &[AccountLine],
     awaiting: &[AwaitingBalance],
+    notices: &[StoreNotice],
     show_archived: bool,
     names: &super::names::Names,
 ) -> Report {
-    if accounts.is_empty() && awaiting.is_empty() {
+    if accounts.is_empty() && awaiting.is_empty() && notices.is_empty() {
         return Report::ok("no accounts in this store.".into());
     }
     let is_archived = |row: &Row<'_>| match row {
@@ -53,6 +54,10 @@ fn balance(
         Row::Awaiting(_) => false,
     };
     let mut out = String::new();
+    // The one notice line, at the top: locked accounts with reasons,
+    // tolerated decoration pending normalization, and archived accounts
+    // whose settle came back.
+    out.push_str(&store_notices(notices));
     // Reconciled and awaiting accounts are merged in tag order, the store's
     // own order; both arrive sorted, so a merge by tag keeps the whole list
     // sorted.
@@ -146,6 +151,59 @@ fn balance(
     Report::ok(out)
 }
 
+/// The one notice line at the top of a page: every affected tag, named
+/// once, with what the store says about it. Empty when nothing affects the
+/// page, so the line never appears alone.
+fn store_notices(notices: &[StoreNotice]) -> String {
+    if notices.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("NOTICES: this store holds account(s) the page below also reports:\n");
+    for n in notices {
+        match n {
+            StoreNotice::Locked { tag, reason } => match destination(tag) {
+                Ok(dest) => out.push_str(&format!(
+                    "  LOCKED {dest}: {reason}. Its record is preserved exactly as written, \
+                     read-only paths and metadata edits stay open for it, and `rollback` \
+                     repairs it and lifts the lock.\n"
+                )),
+                Err(_) => out.push_str(&format!(
+                    "  LOCKED tag {}: {reason}. Its record is preserved exactly as written, \
+                     read-only paths and metadata edits stay open for it, and `rollback` \
+                     repairs it and lifts the lock.\n",
+                    hex_bytes(tag)
+                )),
+            },
+            StoreNotice::Tolerated { tag, what } => match destination(tag) {
+                Ok(dest) => out.push_str(&format!(
+                    "  TOLERATED {dest}: {what}. This page reads the record's clean meaning; \
+                     the next write normalizes it.\n"
+                )),
+                Err(_) => out.push_str(&format!(
+                    "  TOLERATED tag {}: {what}. This page reads the record's clean meaning; \
+                     the next write normalizes it.\n",
+                    hex_bytes(tag)
+                )),
+            },
+            StoreNotice::RevertedSettle { tag } => match destination(tag) {
+                Ok(dest) => out.push_str(&format!(
+                    "  REVERTED SETTLE {dest}: this archived account's spend was returned by \
+                     the chain, and the reserved amount is spendable again once it is \
+                     unarchived.\n"
+                )),
+                Err(_) => out.push_str(&format!(
+                    "  REVERTED SETTLE tag {}: this archived account's spend was returned by \
+                     the chain, and the reserved amount is spendable again once it is \
+                     unarchived.\n",
+                    hex_bytes(tag)
+                )),
+            },
+        }
+    }
+    out.push('\n');
+    out
+}
+
 /// One line of the balance listing: a reconciled account, or one awaiting
 /// balance. Only for the merge that keeps the listing in tag order.
 enum Row<'a> {
@@ -237,9 +295,10 @@ fn outcome(outcome: &Outcome) -> Report {
         Outcome::Balance {
             accounts: a,
             awaiting,
+            notices,
             show_archived,
             names,
-        } => balance(a, awaiting, *show_archived, names),
+        } => balance(a, awaiting, notices, *show_archived, names),
         Outcome::Accounts { held } => accounts(held),
 
         Outcome::Archived {
@@ -523,7 +582,7 @@ fn outcome(outcome: &Outcome) -> Report {
              {SUBMIT_NOTHING}"
         )),
 
-        Outcome::Status { tag, status } => status_page(tag, status),
+        Outcome::Status { tag, status, notices } => status_page(tag, status, notices),
         Outcome::StatusAwaiting { tag, address } => match destination(tag) {
             Err(e) => cannot_render(tag, &e),
             Ok(dest) => Report::ok(format!(
@@ -1658,7 +1717,7 @@ fn submitted_page(
     }
 }
 
-fn status_page(tag: &crate::addr::Tag, s: &AccountStatus) -> Report {
+fn status_page(tag: &crate::addr::Tag, s: &AccountStatus, notices: &[StoreNotice]) -> Report {
     let dest = match destination(tag) {
         Ok(d) => d,
         Err(e) => return cannot_render(tag, &e),
@@ -1678,7 +1737,8 @@ fn status_page(tag: &crate::addr::Tag, s: &AccountStatus) -> Report {
         AccountStatus::SpendLanded { .. } => String::new(),
     };
     Report::ok(format!(
-        "{dest}\n  balance  {} nanoMCM\n  index    {}\n  state    {}{tail}",
+        "{}{dest}\n  balance  {} nanoMCM\n  index    {}\n  state    {}{tail}",
+        store_notices(notices),
         s.balance(),
         s.index().get(),
         state_of(s),
