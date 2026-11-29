@@ -363,8 +363,9 @@ pub struct Pending {
 /// at any time.
 ///
 /// A locked slot (see [`Lock`]) holds the record's bytes verbatim instead of
-/// a rebuilt meaning: `pending`, `settled` and `archived` are empty, and the
-/// rewrite writes `lock`'s bytes back unchanged.
+/// a rebuilt meaning: `pending` and `settled` are empty, `archived` is the
+/// record's own bit 2 read without interpreting the rest, and the rewrite
+/// writes `lock`'s bytes back unchanged.
 pub(crate) struct Slot {
     /// `None` only for a locked record whose kind byte is unknown, where no
     /// account can be built.
@@ -1129,7 +1130,10 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
                 account,
                 pending: None,
                 settled: None,
-                archived: false,
+                // The archive bit is format-level: it sits at a fixed offset
+                // and means the same thing for every kind, so a locked slot
+                // keeps the record's own answer instead of a default.
+                archived: pending_flag & 0b100 != 0,
                 lock: Some(Lock { reason, raw }),
             }
         };
@@ -3406,6 +3410,11 @@ mod tests {
                 lock.reason.contains("flags byte") || lock.reason.contains("both an open"),
                 "flags {flags:#05b} locked the account for the wrong reason: {}",
                 lock.reason
+            );
+            assert_eq!(
+                slot.archived,
+                flags & 0b100 != 0,
+                "the locked slot did not keep the record's own archive bit for flags {flags:#05b}"
             );
         }
 

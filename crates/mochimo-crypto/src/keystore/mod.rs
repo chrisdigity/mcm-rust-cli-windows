@@ -287,6 +287,13 @@ pub struct AccountView {
     /// that is still watched, refused for sending, and reversible at any
     /// time; see [`Keystore::set_archived`].
     pub archived: bool,
+    /// Why the account is locked, when it is: what its record says that
+    /// cannot be honored. `None` for an unlocked account. The same reason
+    /// [`Keystore::locks`] reports and [`Error::UnexpectedState`] carries;
+    /// the record's bytes ride every rewrite verbatim until the rollback
+    /// walk repairs it. While the lock stands, `pending` and `settled` are
+    /// `None`: the record's reservation bytes are not interpreted.
+    pub lock: Option<&'static str>,
 }
 
 enum State {
@@ -894,6 +901,9 @@ impl<M: Medium> Keystore<M> {
     }
 
     /// A non-secret view of the account with `tag`, if the store holds it.
+    /// A locked account's view carries its name, archive state and lock
+    /// reason, so one call renders it completely; its reservation fields
+    /// are `None` while the lock stands (see [`AccountView::lock`]).
     pub fn view(&self, tag: &Tag) -> Result<Option<AccountView>> {
         let (_, slots, meta) = self.live()?;
         let Some(slot) = slots.get(tag) else {
@@ -919,6 +929,7 @@ impl<M: Medium> Keystore<M> {
             settled: slot.settled,
             name,
             archived: slot.archived,
+            lock: slot.lock.as_ref().map(|lock| lock.reason),
         }))
     }
 
@@ -1702,7 +1713,9 @@ impl<M: Medium> Keystore<M> {
         self.poison_on(applied)
     }
 
-    /// The account's archive state (the record's bit 2, version 5).
+    /// The account's archive state (the record's bit 2, version 5). For a
+    /// locked record this is the record's own bit 2, read without
+    /// interpreting the rest of the record.
     ///
     /// # Errors
     ///

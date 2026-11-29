@@ -8155,7 +8155,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert_eq!",
-        159,
+        160,
         "same #[cfg(test)] KAT module: the hand-assembled image against \
          encode, the parsed fields against the literals, and the \
          image length against the closed formula plus the captured v1 \
@@ -8179,7 +8179,10 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          swapped records, and its rebuild-to-canonical assertion. The orphan \
          fixture pin added seven: the version word, the length decomposition, \
          the generation, the record count, the record's index, the orphan \
-         frame's entry count, and the orphaned name entry's bytes.",
+         frame's entry count, and the orphaned name entry's bytes. The locked \
+         slot's own bit 2 added one: the odd-state refusal loop's equality \
+         (0b111 joined the loop for the both-blocks claim beside the archive \
+         bit) that each locked slot keeps the record's archive bit.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",

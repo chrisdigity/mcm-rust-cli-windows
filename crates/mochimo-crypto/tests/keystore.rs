@@ -3050,6 +3050,7 @@ fn a_locked_account_refuses_record_writes_takes_metadata_and_the_rollback_walk_r
     let view = ks.view(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
     assert_eq!(view.wots_index, pos(1), "the locked account's view lost its index");
     assert_eq!((view.pending, view.settled), (None, None), "a locked view carries block meaning");
+    assert_eq!(view.lock, Some(REASON), "the locked account's view did not carry the lock's reason");
     assert!(!ks.archived(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")), "the locked account answered archived");
 
     // Record-changing operations refuse with the lock's own error; nothing
