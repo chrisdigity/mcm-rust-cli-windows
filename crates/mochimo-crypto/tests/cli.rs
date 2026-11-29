@@ -2287,9 +2287,9 @@ fn enum_variants(src: &str, header: &str) -> usize {
 
 /// `--node` is required exactly where a node is used, and the help says so.
 ///
-/// `create`, `add`, `address` and `rename` need no node. The rule is
-/// `Command::needs_node`, whose `match` has no wildcard, so a new verb must
-/// decide.
+/// `create`, `add`, `address`, `rename`, `archive` and `unarchive` need no
+/// node. The rule is `Command::needs_node`, whose `match` has no wildcard,
+/// so a new verb must decide.
 ///
 /// Every verb is listed with its minimal argv; the list is checked against
 /// the `Command` variants and the `HELP` verbs so an omission fails. Without
@@ -2297,7 +2297,7 @@ fn enum_variants(src: &str, header: &str) -> usize {
 /// `node: None`; with it every verb parses and keeps it. The usage text is
 /// then checked against the same rule.
 #[test]
-fn only_create_add_address_and_rename_parse_without_a_node() {
+fn create_add_address_rename_archive_and_unarchive_parse_without_a_node() {
     let tag = prefixed(&TAG);
     let to = prefixed(&TO);
     let hash = "0x18593f2f13964e5e2a07f147a7d706292f5638b3894daff55eecf3b1b812ccaf";
