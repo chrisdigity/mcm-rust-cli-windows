@@ -1206,14 +1206,18 @@ impl<M: Medium> Keystore<M> {
                 (_, Some(lock)) => {
                     if repair == Some(tag) {
                         if let Some(account) = &slot.account {
+                            // The repair replaces the record's broken fields;
+                            // the archive bit is not one of them, so the
+                            // fallback keeps the slot's own answer (the
+                            // record's bit 2, read at parse).
                             let (wots_index, pending, settled, archived) = match &over {
                                 Some(o) if o.tag == tag => (
                                     o.wots_index,
                                     o.pending,
                                     o.settled,
-                                    o.archived.unwrap_or(false),
+                                    o.archived.unwrap_or(slot.archived),
                                 ),
-                                _ => (account.wots_index(), None, None, false),
+                                _ => (account.wots_index(), None, None, slot.archived),
                             };
                             records.push(RecordRef {
                                 tag: *tag,
@@ -1512,7 +1516,10 @@ impl<M: Medium> Keystore<M> {
                 wots_index: target,
                 pending: None,
                 settled: None,
-                archived: Some(false),
+                // The repair clears the blocks and lifts the lock; the
+                // archive bit is not a broken field, so `None` keeps the
+                // record's own answer.
+                archived: None,
             }),
             Some(tag),
             None,

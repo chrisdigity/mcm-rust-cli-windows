@@ -3094,6 +3094,60 @@ fn a_locked_account_refuses_record_writes_takes_metadata_and_the_rollback_walk_r
         .unwrap_or_else(|e| panic!("the repaired account still refuses sends: {e}"));
 }
 
+/// The repair preserves the archive bit: a locked record that carries bit 2
+/// opens with the account locked and archived, the view renders both facts,
+/// and the acknowledged rollback walk lifts the lock and clears the blocks
+/// while the archive state stays set -- the archive bit is not a broken
+/// field, so the repair does not unarchive what it repairs
+/// (`testdata/README.md` has the capture recipe).
+#[test]
+fn the_rollback_walk_repairs_a_locked_archived_account_and_keeps_it_archived() {
+    const V5_LOCKED_ARCHIVED: &[u8] = include_bytes!("../testdata/keystore_v5_locked_archived_snapshot.bin");
+    const REASON: &str = "the record claims both an open and a settled block";
+    let dir = ScratchDir::new("locked-archived-account");
+    drop(Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}")));
+    write_snapshot(&dir, V5_LOCKED_ARCHIVED);
+    let mut ks = Keystore::open(dir.path(), &keystore_harness::unlock()).unwrap_or_else(|e| panic!("{e}"));
+
+    // The lock and the archive state are both the record's own facts.
+    assert_eq!(
+        ks.locks().unwrap_or_else(|e| panic!("{e}")),
+        vec![(IMPORTED_TAG, REASON)],
+        "the locked-archived capture did not open with the both-blocks lock"
+    );
+    assert!(
+        ks.archived(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")),
+        "the locked record's own archive bit did not read back as archived"
+    );
+    let view = ks.view(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert_eq!(view.lock, Some(REASON), "the locked account's view did not carry the lock's reason");
+    assert!(view.archived, "the locked account's view did not carry the archive state");
+    assert_eq!(view.wots_index, pos(1), "the locked account's view lost its index");
+
+    // Metadata edits still work on the locked archived account.
+    let _durable = ks.set_display_name(&IMPORTED_TAG, b"repairing").unwrap_or_else(|e| panic!("{e}"));
+
+    // The repair lifts the lock and clears the blocks; the archive state
+    // stays exactly as the record carried it.
+    let index = ks.persist_rollback_to(&IMPORTED_TAG, pos(0)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(index, pos(0), "the repair did not land on the confirmed index");
+    assert!(ks.locks().unwrap_or_else(|e| panic!("{e}")).is_empty(), "the repair did not lift the lock");
+    assert!(
+        ks.archived(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")),
+        "the repair unarchived the account it repaired: the archive bit is not a broken field"
+    );
+    let view = ks.view(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert!(view.archived && view.lock.is_none(), "the repaired view lost the archive state or grew a lock");
+
+    // The account operates again, still archived: the send gate refuses it
+    // by archive, not by lock.
+    let gate = ks.persist_advance(&IMPORTED_TAG, &DIGEST, FIGURES).err();
+    assert!(
+        matches!(gate, Some(Error::AccountArchived { .. })),
+        "the repaired archived account did not answer the send gate's own refusal: {gate:?}"
+    );
+}
+
 /// The decoration the version-5 arm tolerates on open is reported through
 /// the structured accessor, the record's meaning stays clean, and the next
 /// write normalizes it so the notice clears (`testdata/README.md` has the
