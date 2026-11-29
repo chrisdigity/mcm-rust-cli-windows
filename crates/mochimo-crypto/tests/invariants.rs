@@ -3076,7 +3076,9 @@ fn spend_state_is_never_observed_half_advanced() {
             .unwrap_or_else(|| panic!("interruption point {k}: derived account vanished"));
         assert_eq!(derived.wots_index.get(), 5, "interruption point {k}: the sibling account moved");
         let mut roots = 0;
-        for r in ks.into_records().unwrap_or_else(|e| panic!("{e}")) {
+        let (records, unreadable) = ks.into_records().unwrap_or_else(|e| panic!("{e}"));
+        assert!(unreadable.is_empty(), "interruption point {k}: unreadable records appeared: {unreadable:?}");
+        for r in records {
             match r {
                 AccountRecord::Imported { root, .. } => {
                     assert_eq!(root.expose(), &ROOT, "interruption point {k}: the root did not survive");
@@ -7990,18 +7992,20 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "assert_eq!",
-        3,
+        4,
         "inside the #[cfg(test)] unit-test module: the \
          premise generation, the generation a fresh open reads after the \
-         failed application, and the position it reads.",
+         failed application, the position it reads, and `into_records`'s \
+         equality on the unreadable pair it reports.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "assert!",
-        2,
+        3,
         "same #[cfg(test)] module: the application's refusal is the Range \
-         `advance_to` gives, and the handle's next call is Poisoned -- the \
-         assertion the item exists for.",
+         `advance_to` gives, the handle's next call is Poisoned -- the \
+         assertion the item exists for -- and `into_records`'s empty-records \
+         check on a store whose one slot is unreadable.",
     ),
     (
         "crates/mochimo-crypto/src/cli/args.rs",
@@ -8079,10 +8083,12 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "panic!",
-        7,
+        12,
         "same #[cfg(test)] module: `unwrap_or_else(|e| panic!(..))` on the \
          steps that must succeed around the one that must fail -- create, \
-         add, the generation reads, the reopen and the view.",
+         add, the generation reads, the reopen and the view -- and \
+         `into_records`' test, whose create, add, open and consume must \
+         succeed and whose fresh open must not be poisoned.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/medium.rs",

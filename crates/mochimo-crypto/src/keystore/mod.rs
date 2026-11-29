@@ -1935,14 +1935,33 @@ impl<M: Medium> Keystore<M> {
     /// Consume the handle into its records: the only path by which key
     /// material leaves a keystore, like `Account::to_record`. The lock is
     /// released when the handle drops.
-    pub fn into_records(self) -> Result<Vec<AccountRecord>> {
+    ///
+    /// A locked record whose kind this build does not read has no `Account`
+    /// to convert, so it is not among the records. It is not dropped
+    /// silently: its tag and the lock's reason come back in the second vec,
+    /// in the same shape [`Self::locks`] reports, so a caller can surface
+    /// the omission through its own reporting instead of discovering it by
+    /// counting. The returned records' meaning is unchanged.
+    pub fn into_records(self) -> Result<(Vec<AccountRecord>, Vec<(Tag, &'static str)>)> {
         match self.state {
-            State::Live { slots, .. } => Ok(
-                slots
-                    .into_values()
-                    .filter_map(|s| s.account.map(|a| a.to_record()))
-                    .collect(),
-            ),
+            State::Live { slots, .. } => {
+                let mut records = Vec::with_capacity(slots.len());
+                let mut unreadable = Vec::new();
+                for (tag, s) in slots {
+                    match s.account {
+                        Some(a) => records.push(a.to_record()),
+                        None => {
+                            let reason = s
+                                .lock
+                                .as_ref()
+                                .map(|lock| lock.reason)
+                                .unwrap_or("the record holds no account this build can convert");
+                            unreadable.push((tag, reason));
+                        }
+                    }
+                }
+                Ok((records, unreadable))
+            }
             State::Poisoned(first) => Err(Error::Poisoned {
                 first: Box::new(first),
             }),
@@ -2049,6 +2068,66 @@ mod tests {
             .unwrap_or_else(|| panic!("the account is gone from disk"));
         assert_eq!(view.wots_index, WotsIndex::ZERO, "the image on disk moved the position");
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `into_records` reports the records it cannot convert instead of
+    /// dropping them: a slot whose kind this build does not read has no
+    /// `Account`, and its tag comes back beside the records with the lock's
+    /// reason, in `locks`' shape. Built by hand here because no writer
+    /// produces an unreadable slot; the sealed-image seam covers the parse
+    /// that makes one.
+    #[test]
+    fn into_records_reports_the_records_it_cannot_convert() {
+        let dir = scratch("into-records-unreadable");
+        let init = Init {
+            password: PASSWORD,
+            salt: [3u8; SALT_LEN],
+            nonce_seed: NONCE_SEED,
+            kdf: Kdf::CHEAP_FOR_TESTS,
+        };
+        let mut ks = Keystore::create(&dir, &init).unwrap_or_else(|e| panic!("{e}"));
+        let master = Secret::new([7u8; SEED_LEN]);
+        let account = Account::derive(&master, 0);
+        let tag = account.tag();
+        ks.add(account).unwrap_or_else(|e| panic!("{e}"));
+        drop(ks);
+        let mut ks = Keystore::open(
+            &dir,
+            &Unlock {
+                password: PASSWORD,
+                nonce_seed: NONCE_SEED,
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        match &mut ks.state {
+            State::Live { slots, .. } => {
+                slots.insert(
+                    tag,
+                    Slot {
+                        account: None,
+                        pending: None,
+                        settled: None,
+                        archived: false,
+                        lock: Some(format::Lock {
+                            reason: "the record's kind byte is not one this build reads",
+                            raw: Box::new([0u8; format::RECORD_LEN]),
+                        }),
+                    },
+                );
+            }
+            State::Poisoned { .. } => panic!("a fresh open is not poisoned"),
+        }
+        let (records, unreadable) = ks.into_records().unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            records.is_empty(),
+            "a store whose one slot is unreadable yielded a record"
+        );
+        assert_eq!(
+            unreadable,
+            vec![(tag, "the record's kind byte is not one this build reads")],
+            "the unreadable record was not reported beside the records"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
