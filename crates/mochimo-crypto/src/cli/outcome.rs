@@ -31,6 +31,9 @@ use super::reconcile::Reviewed;
 pub struct AccountLine {
     pub tag: Tag,
     pub status: AccountStatus,
+    /// The record's archive state (version 5, bit 2). Drives the balance
+    /// listing's rules; see `render::balance`.
+    pub archived: bool,
 }
 
 /// What the store said about its own format version: `Some(from)` when this
@@ -228,11 +231,23 @@ pub enum Outcome {
     Balance {
         accounts: Vec<AccountLine>,
         awaiting: Vec<AwaitingBalance>,
+        /// Whether the operator asked to see the archived accounts too
+        /// (`--show-archived`).
+        show_archived: bool,
         /// The display names the store holds, by tag: an account's name, to
         /// show on its row. Both row kinds read it. A newtype, because a
         /// decision carries no `String`
         /// (`the_decision_layer_carries_no_prose`).
         names: super::names::Names,
+    },
+    /// The account's archive state was set: archived, or brought back.
+    /// Needs no node and no reconciliation; the store rewrote one record's
+    /// bit 2.
+    Archived {
+        tag: Tag,
+        /// What the account is now: `true` archived, `false` working again.
+        archived: bool,
+        upgraded: Upgraded,
     },
     /// Every account the store holds, from records alone.
     Accounts { held: Vec<Held> },
@@ -422,6 +437,13 @@ pub enum Outcome {
     /// The same state reached through `rename`, which names the store's
     /// accounts and the tag it was given.
     NoAccountToRename { tag: Tag },
+    /// `archive` or `unarchive` for a tag the store does not hold. Nothing
+    /// was written.
+    NoAccountToArchive {
+        tag: Tag,
+        /// What was asked: `true` archive, `false` unarchive.
+        archived: bool,
+    },
     /// A derivation was asked of a store whose accounts are all imported.
     NoMasterSeed,
     /// `address --account N` for an account the store already holds: the

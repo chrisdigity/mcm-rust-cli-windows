@@ -188,7 +188,7 @@ fn balance_reports_every_account_after_reconciliation() {
     let r = run_on(
         "cli-balance",
         Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000))]),
-        &Command::Balance,
+        &Command::Balance { show_archived: false },
     );
     assert_eq!(r.code, Code::Ok, "an in-sync store did not open: {}", r.text);
     // A destination, not a hex tag: the line an operator copies.
@@ -214,7 +214,7 @@ fn a_divergence_refuses_startup_with_code_2_and_names_what_diverged() {
     let r = run_on(
         "cli-diverged",
         Chain::new(&[(TAG, ChainState::At(addr_at(2), 5_000_000))]),
-        &Command::Balance,
+        &Command::Balance { show_archived: false },
     );
     assert_eq!(
         r.code,
@@ -235,7 +235,7 @@ fn an_unreachable_chain_refuses_rather_than_assuming() {
     let r = run_on(
         "cli-unreachable",
         Chain::new(&[(TAG, ChainState::Unreachable)]),
-        &Command::Balance,
+        &Command::Balance { show_archived: false },
     );
     assert_eq!(r.code, Code::StartupRefused, "output: {}", r.text);
 }
@@ -315,7 +315,7 @@ fn address_makes_no_request_at_all() {
         inner: Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000))]),
         calls: std::rc::Rc::clone(&calls),
     });
-    let r = cli::run(ks, client, &Command::Balance);
+    let r = cli::run(ks, client, &Command::Balance { show_archived: false });
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert!(calls.get() > 0, "balance made no request, so the counter is not counting");
     println!("address requests: 0 across 2 shape(s); balance made {} as the control", calls.get());
@@ -1286,7 +1286,7 @@ fn reconcile_with_the_number_the_report_named_advances_the_store() {
 
     // And the store now opens: `balance` is in sync at index 2.
     let ks = reopen("after reconcile", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
-    let b = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(2), 9))])), &Command::Balance);
+    let b = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(2), 9))])), &Command::Balance { show_archived: false });
     assert_eq!(b.code, Code::Ok, "balance after the advance: {}", b.text);
     assert_says(&b, "index 2", "balance");
     assert_says(&b, "in sync", "balance");
@@ -1408,7 +1408,7 @@ fn reconcile_rolls_back_only_to_the_index_the_chain_shows_behind() {
     assert_eq!(stored_index(&d3), 1, "the rollback did not reach disk");
 
     let ks = reopen("after rollback", d3.path()).result.unwrap_or_else(|e| panic!("{e}"));
-    let b = cli::run(ks, at(1), &Command::Balance);
+    let b = cli::run(ks, at(1), &Command::Balance { show_archived: false });
     assert_eq!(b.code, Code::Ok, "balance after the rollback: {}", b.text);
     assert_says(&b, "in sync", "balance");
 }
@@ -1504,7 +1504,7 @@ fn status_and_reconcile_refuse_a_tag_the_store_does_not_hold_by_name() {
 /// unlocated address, nothing otherwise.
 #[test]
 fn the_startup_refusal_names_the_next_step_only_where_one_exists() {
-    let r = run_on("cli-next-ahead", Chain::new(&[(TAG, ChainState::At(addr_at(3), 9))]), &Command::Balance);
+    let r = run_on("cli-next-ahead", Chain::new(&[(TAG, ChainState::At(addr_at(3), 9))]), &Command::Balance { show_archived: false });
     assert_eq!(r.code, Code::StartupRefused);
     assert_says(&r, &format!("reconcile 0x{} --advance-to 3", hexs(&TAG)), "refusal, ahead");
     // Far ahead but within the default walk: the startup page names the
@@ -1512,12 +1512,12 @@ fn the_startup_refusal_names_the_next_step_only_where_one_exists() {
     // positions here, so its line is asserted on the `status` page
     // (`status_reports_a_divergence_without_opening_a_wallet`), which uses
     // the same `next_steps`.
-    let r2 = run_on("cli-next-far", Chain::new(&[(TAG, ChainState::At(addr_at(30), 9))]), &Command::Balance);
+    let r2 = run_on("cli-next-far", Chain::new(&[(TAG, ChainState::At(addr_at(30), 9))]), &Command::Balance { show_archived: false });
     assert_eq!(r2.code, Code::StartupRefused);
     assert_says(&r2, &format!("reconcile 0x{} --advance-to 30", hexs(&TAG)), "refusal, far ahead");
     // An unfunded account at position 0 is awaiting balance, which opens and
     // lists calmly rather than refusing.
-    let r3 = run_on("cli-next-absent", Chain::new(&[(TAG, ChainState::Absent)]), &Command::Balance);
+    let r3 = run_on("cli-next-absent", Chain::new(&[(TAG, ChainState::Absent)]), &Command::Balance { show_archived: false });
     assert_eq!(r3.code, Code::Ok, "an awaiting account refused startup:\n{}", r3.text);
     assert_says(&r3, "awaiting balance", "the awaiting listing");
     assert!(!r3.text.contains("In this program"), "a next step was printed for an arm that has none:\n{}", r3.text);
@@ -1620,7 +1620,7 @@ fn acting_commands_refuse_an_awaiting_account_and_balance_lists_it() {
         drop(ks);
         let ks = reopen("cli awaiting balance", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
         let absent = Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::Absent)]);
-        let r = cli::run(ks, MeshClient::new(absent), &Command::Balance);
+        let r = cli::run(ks, MeshClient::new(absent), &Command::Balance { show_archived: false });
         assert_eq!(r.code, Code::Ok, "balance did not open:\n{}", r.text);
         assert_says(&r, "AWAITING BALANCE", "the awaiting note");
         assert!(
@@ -1665,7 +1665,7 @@ fn acting_commands_refuse_an_awaiting_account_and_balance_lists_it() {
     let r = cli::run(
         ks,
         MeshClient::new(Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::At(paid, 42))])),
-        &Command::Balance,
+        &Command::Balance { show_archived: false },
     );
     assert_eq!(r.code, Code::Ok, "balance after funding refused:\n{}", r.text);
     assert!(r.text.contains(&tag_destination()) && r.text.contains("in sync"), "the funded account is not in sync:\n{}", r.text);
@@ -1676,6 +1676,142 @@ fn acting_commands_refuse_an_awaiting_account_and_balance_lists_it() {
         r.text
     );
     assert_eq!(before, dir.snapshot_bytes(), "the promotion wrote to the store");
+}
+
+// ---------------------------------------------------------------------------
+// archive: set aside, get back
+// ---------------------------------------------------------------------------
+
+/// `archive` sets the record's archive state durably and says so; a send
+/// from an archived account is refused by the send gate's own policy error,
+/// naming the unarchive way out; and address display and status keep working
+/// on the archived account. `unarchive` restores sending.
+#[test]
+fn archive_sets_the_state_the_send_gate_refuses_and_unarchive_restores() {
+    // Archive through the command: the report names the destination.
+    let (dir, r) =
+        run_on_keeping("cli-archive", Chain::new(&[]), &Command::Archive { tag: TAG, archived: true });
+    assert_eq!(r.code, Code::Ok, "archive refused:
+{}", r.text);
+    assert_says(&r, "archived account", "the archive report");
+    assert_says(&r, &tag_destination(), "the destination, so the tag is recognizable");
+    assert!(r.text.contains("unarchive"), "the report does not say how to reverse it:
+{}", r.text);
+
+    // A send from the archived account is refused by the gate, not by the
+    // planner: the refusal names the account and the way out, and nothing
+    // reaches the socket.
+    let ks = reopen("cli archive send", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let chain = Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000))]);
+    let log = chain.submit_log();
+    let r = cli::run(ks, MeshClient::new(chain), &Command::Send(spend()));
+    assert_eq!(r.code, Code::Refused, "a send from an archived account did not refuse:
+{}", r.text);
+    assert_says(&r, "is archived", "the send gate's refusal");
+    assert_says(&r, "unarchive", "the way out");
+    assert!(log.borrow().is_empty(), "a refused send reached the socket");
+
+    // Address display and status keep working on the archived account.
+    let ks = reopen("cli archive address", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[])), &Command::Address { tag: Some(TAG), account: None });
+    assert_eq!(r.code, Code::Ok, "address on an archived account refused:
+{}", r.text);
+    assert_says(&r, &tag_destination(), "the address page");
+    let ks = reopen("cli archive status", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000))])),
+        &Command::Status { tag: TAG, scan_to: None },
+    );
+    assert_eq!(r.code, Code::Ok, "status on an archived account refused:
+{}", r.text);
+
+    // Unarchive restores sending: the same spend is laid out and signed.
+    let ks = reopen("cli archive unarchive", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[])), &Command::Archive { tag: TAG, archived: false });
+    assert_eq!(r.code, Code::Ok, "unarchive refused:
+{}", r.text);
+    assert_says(&r, "unarchived account", "the unarchive report");
+    let ks = reopen("cli archive send again", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let chain = Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000))]);
+    chain.accepts_submit(id_for_the_spend("cli-archive-send-again"));
+    let r = cli::run(ks, MeshClient::new(chain), &Command::Send(spend()));
+    assert_eq!(r.code, Code::Ok, "a send after unarchiving was refused:
+{}", r.text);
+    assert_says(&r, "RETRY ARTIFACT", "the artifact page");
+}
+
+/// The balance listing rules: archived accounts are hidden behind one count
+/// line, `--show-archived` lists them all marked, and an archived account
+/// that holds balance force-appears in a marked section either way, so
+/// money reappearing cannot be missed.
+#[test]
+fn balance_hides_archived_accounts_shows_them_on_the_flag_and_force_appears_those_with_balance() {
+    // Archived with no balance: hidden behind the count line.
+    let (dir, r) =
+        run_on_keeping("cli-archive-list", Chain::new(&[]), &Command::Archive { tag: TAG, archived: true });
+    assert_eq!(r.code, Code::Ok, "archive refused:
+{}", r.text);
+    let ks = reopen("cli archive hidden", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 0))])),
+        &Command::Balance { show_archived: false },
+    );
+    assert_eq!(r.code, Code::Ok, "balance refused:
+{}", r.text);
+    assert!(!r.text.contains(&tag_destination()), "the archived account was listed:
+{}", r.text);
+    assert_says(&r, "1 archived account(s) with no balance are not listed", "the count line");
+    assert_says(&r, "balance --show-archived", "the count line names the flag");
+
+    // The flag lists it, marked.
+    let ks = reopen("cli archive flagged", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 0))])),
+        &Command::Balance { show_archived: true },
+    );
+    assert_eq!(r.code, Code::Ok, "balance --show-archived refused:
+{}", r.text);
+    assert_says(&r, &tag_destination(), "the flagged listing");
+    assert_says(&r, "ARCHIVED,", "the marked state");
+    assert!(!r.text.contains("are not listed"), "the count line ran beside the full listing:
+{}", r.text);
+
+    // Archived and paid: force-appears in the marked section, flag or not.
+    let ks = reopen("cli archive paid hidden", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000))])),
+        &Command::Balance { show_archived: false },
+    );
+    assert_eq!(r.code, Code::Ok, "balance refused:
+{}", r.text);
+    assert_says(&r, "ARCHIVED, WITH BALANCE", "the marked section");
+    assert_says(&r, &tag_destination(), "the paid archived account's row");
+
+    // And the unarchived account lists ordinarily again: no marker, no
+    // section, no count line.
+    let ks = reopen("cli archive normal", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[])), &Command::Archive { tag: TAG, archived: false });
+    assert_eq!(r.code, Code::Ok, "unarchive refused:
+{}", r.text);
+    let ks = reopen("cli archive normal list", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000))])),
+        &Command::Balance { show_archived: false },
+    );
+    assert_eq!(r.code, Code::Ok, "balance refused:
+{}", r.text);
+    assert_says(&r, &tag_destination(), "the ordinary row");
+    assert!(r.text.contains("in sync"), "the unarchived account is not in sync:
+{}", r.text);
+    assert!(!r.text.contains("ARCHIVED"), "an unarchived account rendered an archive marker:
+{}", r.text);
+    assert!(!r.text.contains("are not listed"), "the count line ran with nothing hidden:
+{}", r.text);
 }
 
 /// The recovery commands refuse an awaiting account with the calm named
@@ -2049,11 +2185,15 @@ fn only_create_add_address_and_rename_parse_without_a_node() {
     let to = prefixed(&TO);
     let hash = "0x18593f2f13964e5e2a07f147a7d706292f5638b3894daff55eecf3b1b812ccaf";
     let cold_claim = ["claim", tag.as_str(), "5"];
-    let verbs: [(&str, Vec<&str>, bool); 28] = [
+    let verbs: [(&str, Vec<&str>, bool); 30] = [
         ("create", vec!["create"], false),
         ("add", vec!["add"], false),
         ("address", vec!["address"], false),
         ("rename", vec!["rename", &tag, "savings"], false),
+        // The archive state changes: one `Command::Archive` variant, two
+        // verbs, neither needing a node.
+        ("archive", vec!["archive", &tag], false),
+        ("unarchive", vec!["unarchive", &tag], false),
         ("balance", vec!["balance"], true),
         ("send", vec!["send", &tag, &to, "1"], true),
         ("settle", vec!["settle", &tag], true),
@@ -2088,17 +2228,20 @@ fn only_create_add_address_and_rename_parse_without_a_node() {
     ];
     // `Command::Validator` covers three verbs (`set-delegate`,
     // `clear-delegate`, `claim`) and `Command::Staking` four (`stake`,
-    // `unstake`, `accept`, `revoke`), and the one verb `reconcile` has two
-    // variants (`Reconcile` and `Rollback`), so there are four fewer
+    // `unstake`, `accept`, `revoke`), the one verb `reconcile` has two
+    // variants (`Reconcile` and `Rollback`), and `Command::Archive` covers
+    // two verbs (`archive` and `unarchive`), so there are four fewer
     // variants than verbs.
     const VERBS_PER_VALIDATOR_VARIANT: usize = 3;
     const VERBS_PER_STAKING_VARIANT: usize = 4;
+    const VERBS_PER_ARCHIVE_VARIANT: usize = 2;
     const VARIANTS_OF_RECONCILE: usize = 2;
     // Check the table against the source: `Command`'s variants in `args.rs`
     // and the verbs in `HELP`. A new verb without a row fails here.
     let variants = enum_variants(include_str!("../src/cli/args.rs"), "pub enum Command {");
     assert_eq!(
-        variants + VERBS_PER_VALIDATOR_VARIANT - 1 + VERBS_PER_STAKING_VARIANT - 1 - (VARIANTS_OF_RECONCILE - 1),
+        variants + VERBS_PER_VALIDATOR_VARIANT - 1 + VERBS_PER_STAKING_VARIANT - 1
+            + VERBS_PER_ARCHIVE_VARIANT - 1 - (VARIANTS_OF_RECONCILE - 1),
         verbs.len(),
         "`Command` has {variants} variant(s) and this table lists {}; add the verb here",
         verbs.len()
@@ -2179,7 +2322,10 @@ fn only_create_add_address_and_rename_parse_without_a_node() {
         }
     }
     assert_eq!(walked, verbs.len(), "the walk did not cover every verb");
-    assert_eq!(without, 4, "exactly create, add, address and rename run without a node");
+    assert_eq!(
+        without, 6,
+        "exactly create, add, address, rename, archive and unarchive run without a node"
+    );
 
     // The help text must match the parser: the usage line marks the flag
     // optional and the closing sentence names the three commands that do not
@@ -2190,8 +2336,10 @@ fn only_create_add_address_and_rename_parse_without_a_node() {
         "the usage line does not mark --node optional: {usage:?}"
     );
     assert!(
-        args::HELP.contains("create, add, address and rename need no `--node`"),
-        "the help's closing sentence no longer says which four commands run without a node"
+        args::HELP.contains(
+            "create, add, address, rename and the archive state changes need no `--node`",
+        ),
+        "the help's closing sentence no longer says which commands run without a node"
     );
     println!("CLI node requirement: {walked} verb(s) walked, {without} run without a node");
 }
@@ -2611,7 +2759,7 @@ fn the_whole_flow_from_an_empty_directory_to_a_settled_spend() {
 
     // 4. balance -- the first command that opens a Wallet.
     let ks = reopen("cli flow 3", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
-    let r = cli::run(ks, MeshClient::new(funded()), &Command::Balance);
+    let r = cli::run(ks, MeshClient::new(funded()), &Command::Balance { show_archived: false });
     assert_eq!(r.code, Code::Ok, "balance refused after funding: {}", r.text);
     assert_says(&r, "5000000", "balance");
 
@@ -5814,7 +5962,7 @@ fn p10_child_session() {
 
     let report = match cmd.as_str() {
         "status" => cli::run(ks, client, &Command::Status { tag: TAG, scan_to: None }),
-        "balance" => cli::run(ks, client, &Command::Balance),
+        "balance" => cli::run(ks, client, &Command::Balance { show_archived: false }),
         "settle" => cli::run(ks, client, &Command::Settle { tag: TAG }),
         s if s.starts_with("resign:") => {
             let mut sp = spend();
@@ -7130,7 +7278,7 @@ fn the_diverged_accounts_own_send_refuses_by_name_with_its_report() {
 #[test]
 fn every_command_that_opens_the_wallet_renders_the_diverged_report() {
     for (what, command) in [
-        ("balance", Command::Balance),
+        ("balance", Command::Balance { show_archived: false }),
         ("settle", Command::Settle { tag: mochimo_crypto::derive::derive_account_tag(&master(), 1) }),
     ] {
         let (_dir, ks, _sibling, chain) = emptied_and_funded(&format!("cli-partition-notice-{what}"));
@@ -7140,7 +7288,7 @@ fn every_command_that_opens_the_wallet_renders_the_diverged_report() {
     }
     // `balance` shows the sibling's funds and the diverged report.
     let (_dir, ks, _sibling, chain) = emptied_and_funded("cli-partition-balance");
-    let r = cli::run(ks, MeshClient::new(chain), &Command::Balance);
+    let r = cli::run(ks, MeshClient::new(chain), &Command::Balance { show_archived: false });
     assert_eq!(r.code, Code::Ok, "balance refused a store with one good account:\n{}", r.text);
     assert_says(&r, "9000000", "balance lists the reconciled account's funds");
     assert_says(&r, "did not resolve this tag", "balance lists the diverged account");
@@ -7161,7 +7309,7 @@ fn a_store_where_no_account_reconciles_still_refuses_outright() {
     let r = cli::run(
         ks,
         MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])),
-        &Command::Balance,
+        &Command::Balance { show_archived: false },
     );
     assert_eq!(r.code, Code::StartupRefused, "a store with no operable account opened:\n{}", r.text);
     assert_says(&r, "WALLET WILL NOT START", "the whole-store refusal");
@@ -7175,7 +7323,7 @@ fn a_store_of_only_awaiting_accounts_opens() {
     let r = cli::run(
         ks,
         MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])),
-        &Command::Balance,
+        &Command::Balance { show_archived: false },
     );
     assert_eq!(r.code, Code::Ok, "a store of only awaiting accounts did not open:\n{}", r.text);
     assert_says(&r, "awaiting balance", "the awaiting account is listed calmly");
@@ -8824,7 +8972,7 @@ fn stake_info_shows_the_stake_and_survives_a_refused_stats_endpoint() {
 /// entitlement are shown, since neither is included.
 #[test]
 fn balance_says_its_figures_are_spendable_only() {
-    let r = run_on("cli-balance-spendable", Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000))]), &Command::Balance);
+    let r = run_on("cli-balance-spendable", Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000))]), &Command::Balance { show_archived: false });
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert_says(&r, "5000000 nanoMCM spendable", "balance");
     assert_says(&r, "`stake-info <tag>` shows them", "balance");
@@ -8922,14 +9070,14 @@ fn rename_clear_removes_the_name_and_says_so() {
         reconciled(),
         &Command::Rename { tag: TAG, name: Some("savings".into()) },
     );
-    let balance = run_prepared(&dir, reconciled(), &Command::Balance);
+    let balance = run_prepared(&dir, reconciled(), &Command::Balance { show_archived: false });
     assert_eq!(balance.code, Code::Ok, "{}", balance.text);
     assert_says(&balance, "name savings", "the balance row's name");
     let r = run_prepared(&dir, reconciled(), &Command::Rename { tag: TAG, name: None });
     assert_eq!(r.code, Code::Ok, "rename --clear refused:\n{}", r.text);
     assert_says(&r, "cleared the name", "the clear");
     assert!(!r.text.contains("savings"), "the clear printed the old name:\n{}", r.text);
-    let cleared = run_prepared(&dir, Chain::new(&[]), &Command::Balance);
+    let cleared = run_prepared(&dir, Chain::new(&[]), &Command::Balance { show_archived: false });
     assert!(!cleared.text.contains("name savings"), "the name outlived its clear:\n{}", cleared.text);
     let ks = reopen("cli rename clear readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
@@ -8971,7 +9119,7 @@ fn add_names_the_account_and_the_listings_show_it() {
     );
     assert_eq!(r.code, Code::Ok, "add --name refused:\n{}", r.text);
     let tag1 = mochimo_crypto::derive::derive_account_tag(&master(), 1);
-    let balance = run_prepared(&dir, Chain::new(&[]), &Command::Balance);
+    let balance = run_prepared(&dir, Chain::new(&[]), &Command::Balance { show_archived: false });
     assert_eq!(balance.code, Code::Ok, "{}", balance.text);
     assert_says(&balance, "name receive", "the balance row's name");
     assert!(balance.text.contains(&tag_destination()), "the balance row lost the destination:\n{}", balance.text);

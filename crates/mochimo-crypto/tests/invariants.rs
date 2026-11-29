@@ -5574,6 +5574,14 @@ const DECLARED_UNRESOLVED_SRC_NAMES: &[(&str, &str)] = &[
          (`keystore_v5_snapshot`) has a three-segment name and never reached this table.",
     ),
     (
+        "keystore_v5_archived_snapshot",
+        "a testdata file name, `testdata/keystore_v5_archived_snapshot.bin`:          the version-5 capture with the account named and then archived (flags 0b100), embedded          by `format.rs`'s fixture-pin test through `include_bytes!`. A file name and no `fn`          carries it; a renamed file is a compile error at the `include_bytes!`, not a dangling          citation.",
+    ),
+    (
+        "keystore_v5_archived_reserved_snapshot",
+        "a testdata file name, `testdata/keystore_v5_archived_reserved_snapshot.bin`:          the version-5 capture with an open reservation and the account archived (flags 0b101),          embedded by `format.rs`'s fixture-pin test through `include_bytes!`. A file name and no          `fn` carries it; a renamed file is a compile error at the `include_bytes!`, not a          dangling citation.",
+    ),
+    (
         "keystore_v5_custom_keys_snapshot",
         "a testdata file name, `testdata/keystore_v5_custom_keys_snapshot.bin`: \
          the version-5 capture with a display name and three custom keys set, embedded by \
@@ -8055,7 +8063,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         ".expect()",
-        60,
+        68,
         "inside the #[cfg(test)] KAT module: unwrapping encode/parse on the \
          known-good image, and `Account::import` on the fixture pair the KAT \
          builds its imported record from. Encryption at rest added ten, all in the \
@@ -8078,12 +8086,15 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          canonical re-parse, and the re-encode of the parsed state); the cap \
          test's at-cap parse and its entries lookup; the custom-keys capture \
          pin's parse and its meta-frame lookup; and the image-cap test's \
-         one-more-record probe, now checked against the grown bound.",
+         one-more-record probe, now checked against the grown bound. The archive bit added \
+         eight: the flags-byte test's slot lookups and parses (the three composed \
+         states' slot lookup, the 0b001 parse, the 0b001 slot lookup) and the two new \
+         capture pins' parses, slot lookups, and the reservation's figures read.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert!",
-        43,
+        48,
         "same #[cfg(test)] KAT module: the malformation rows (each prefix \
          truncation and the variant-specific refusals), which format v2 grew by \
          the derived first-key padding, the two imported-record \
@@ -8093,12 +8104,15 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          mutated an image and recomputed a hash became `assert_eq!` rows \
          against one `WrongPassword`, because the AEAD gives every \
          unauthenticated change the same answer. What is left is the AAD-tamper \
-         refusal, the m_cost cap and the canonicality rows that re-seal. The anchors added seven, all in `published_vector_literals_match_the_vendored_rfc_text` and its `hex_tokens` helper: the version and parameter-line needles, the README's copy of each hash, the RFC 8439 hexdump rows, the two-hex-digit token guard and its non-empty floor, and the tag-line token guard. The encoder refusal added four: the image-cap test's one-record-more arm and its two gate probes (a zeroed buffer of exactly `MAX_IMAGE_LEN` bytes passes the length gate to the magic check; one byte more is `Range` naming both bounds), and the encode-refusal test's loop over four inconsistent reservations. Format version 4 added nine: the malformation table's seven new rows -- the state byte's domain (`bad_state`), the relation in the settled state (`settled_relation`), the figures byte's domain (`bad_figures`), the two `figures == 0 => zeros` rows (a dirty balance, a dirty block-to-live), the state-0 zero rule over the figures flag (`figures_without_block`) and the version-3 arm refusing state 2 on the real capture (`v3_state_2`) -- the dispatch test's forged-word arm over the v4 image (`WrongPassword`, because the version word is inside the AAD), and the both-blocks refusal test's `matches!` on the variant. The custom-key work added three: the cap test's two Range refusals (encode and parse of a section one byte over the 64 KiB cap) and the image-cap test's arm showing that one bare record more than the account cap, with the meta section at its cap, still fits the grown bound.",
+         refusal, the m_cost cap and the canonicality rows that re-seal. The anchors added seven, all in `published_vector_literals_match_the_vendored_rfc_text` and its `hex_tokens` helper: the version and parameter-line needles, the README's copy of each hash, the RFC 8439 hexdump rows, the two-hex-digit token guard and its non-empty floor, and the tag-line token guard. The encoder refusal added four: the image-cap test's one-record-more arm and its two gate probes (a zeroed buffer of exactly `MAX_IMAGE_LEN` bytes passes the length gate to the magic check; one byte more is `Range` naming both bounds), and the encode-refusal test's loop over four inconsistent reservations. Format version 4 added nine: the malformation table's seven new rows -- the state byte's domain (`bad_state`), the relation in the settled state (`settled_relation`), the figures byte's domain (`bad_figures`), the two `figures == 0 => zeros` rows (a dirty balance, a dirty block-to-live), the state-0 zero rule over the figures flag (`figures_without_block`) and the version-3 arm refusing state 2 on the real capture (`v3_state_2`) -- the dispatch test's forged-word arm over the v4 image (`WrongPassword`, because the version word is inside the AAD), and the both-blocks refusal test's `matches!` on the variant. The custom-key work added three: the cap test's two Range refusals (encode and parse of a section one byte over the 64 KiB cap) and the image-cap test's arm showing that one bare record more than the account cap, with the meta section at its cap, still fits the grown bound. The archive bit added \
+         five: the flags-byte test's composed-state archive assertions (looped over 0b100, \
+         0b101, 0b110), its 0b001 negative control, its odd-state refusal loop (0b011 and \
+         the bits above bit 2), and the two capture pins' archive-state assertions.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert_eq!",
-        112,
+        133,
         "same #[cfg(test)] KAT module: the hand-assembled image against \
          encode, the parsed fields against the literals, and the \
          image length against the closed formula plus the captured v1 \
@@ -8110,7 +8124,11 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          `the_nonce_does_not_repeat_across_a_forked_store`'s closing arm, \
          asserting `nonce_for` is a function at all -- without it the two \
          inequalities above it are satisfied by a nonce that simply varies, \
-         and nothing repeatable was shown. The anchors added eighteen: the RFC 9106 tag through `crypt::argon2id_v13`, the bridge's agreement, and sixteen in the provenance test and its helpers -- two file hashes, two column-zero heading counts, three label-uniqueness counts, the one-vector and one-tag floors, five RFC 9106 byte runs, the RFC 8439 tag count and its parsed tag. The encoder refusal added four: `image_len(MAX_ACCOUNTS) == MAX_IMAGE_LEN` -- the arm the image-cap defect fails, and the reason the test exists -- and `image_len(0) == MIN_IMAGE_LEN`; and the encode-refusal test's round trip of a consistent reservation, `wots_index` and `pending` each read back. The version refusal added one: the captured version-2 file's verdict -- `UnsupportedVersion` naming its first account -- beside the forged-word arm that names none. Format version 4 added fifteen: nine in the dispatch test -- `read_header` on the v3 pin (version 3, `Kdf::RECOMMENDED`) and the reserved capture read through the public parser (its generation, one derived slot, index 1, the open reservation with `figures: None`, no settled block) -- five in the encode-refusal test's round trips (the figures read back, the migrated shape's `None`, the settled block and both index fields), and one in the both-blocks test (each half alone seals and reads back as itself). The SDK record kind added one: the round-trip test's count of SDK records, which the two-account image must hold none of. Format version 5 added twenty-six: the meta-section round-trip test's image-length decomposition and its parse verdicts (the two accounts' entries, the orphan's, the metadata-free control's length and empty meta); the v5 fixture pin's version words, byte decompositions, meta-section bytes at their offsets, generation, record count and the captured name; and the bare capture's magic and length. The custom-key work added nineteen: the custom-entries test's seven (the section length, the five entries' canonical bytes, the two value round trips, the scrambled section's length, the map equality, and the byte-identical re-seal); the cap test's four (`meta_len` at the cap, the cap image's length, the value read back whole, and `meta_len` one byte over); and the custom-keys capture pin's eight (version word, length decomposition, body length, the four entries' canonical bytes, generation, record count, the entry order, and the opaque custom value).",
+         and nothing repeatable was shown. The anchors added eighteen: the RFC 9106 tag through `crypt::argon2id_v13`, the bridge's agreement, and sixteen in the provenance test and its helpers -- two file hashes, two column-zero heading counts, three label-uniqueness counts, the one-vector and one-tag floors, five RFC 9106 byte runs, the RFC 8439 tag count and its parsed tag. The encoder refusal added four: `image_len(MAX_ACCOUNTS) == MAX_IMAGE_LEN` -- the arm the image-cap defect fails, and the reason the test exists -- and `image_len(0) == MIN_IMAGE_LEN`; and the encode-refusal test's round trip of a consistent reservation, `wots_index` and `pending` each read back. The version refusal added one: the captured version-2 file's verdict -- `UnsupportedVersion` naming its first account -- beside the forged-word arm that names none. Format version 4 added fifteen: nine in the dispatch test -- `read_header` on the v3 pin (version 3, `Kdf::RECOMMENDED`) and the reserved capture read through the public parser (its generation, one derived slot, index 1, the open reservation with `figures: None`, no settled block) -- five in the encode-refusal test's round trips (the figures read back, the migrated shape's `None`, the settled block and both index fields), and one in the both-blocks test (each half alone seals and reads back as itself). The SDK record kind added one: the round-trip test's count of SDK records, which the two-account image must hold none of. Format version 5 added twenty-six: the meta-section round-trip test's image-length decomposition and its parse verdicts (the two accounts' entries, the orphan's, the metadata-free control's length and empty meta); the v5 fixture pin's version words, byte decompositions, meta-section bytes at their offsets, generation, record count and the captured name; and the bare capture's magic and length. The custom-key work added nineteen: the custom-entries test's seven (the section length, the five entries' canonical bytes, the two value round trips, the scrambled section's length, the map equality, and the byte-identical re-seal); the cap test's four (`meta_len` at the cap, the cap image's length, the value read back whole, and `meta_len` one byte over); and the custom-keys capture pin's eight (version word, length decomposition, body length, the four entries' canonical bytes, generation, record count, the entry order, and the opaque custom value). The archive bit added twenty-one: the \
+         flags-byte test's plaintext flag bytes, block round trips (including the 0b001 \
+         version-4 decoding control), and its one-byte-only diff; and the two capture \
+         pins' version words, length decompositions, flag bytes, name bytes, generations, \
+         and the reservation's index, digest and figures.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
@@ -8143,12 +8161,13 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "panic!",
-        2,
+        3,
         "The first `panic!` in this file and both inside the #[cfg(test)] \
          module: `encode_refuses_both_an_open_and_a_settled_block_in_one_record`'s control, \
          which seals each half of the refused pair alone and names the half in its message \
          (`unwrap_or_else(|e| panic!(..))`, the harness's idiom, so a failing control says \
-         which half rather than `called Result::unwrap()`). The format's non-test code still \
+         which half rather than `called Result::unwrap()`), and the flags-byte test's \
+         parse of the composed states, the same idiom. The format's non-test code still \
          contains no panicking construct; the both-blocks refusal itself is `Error::Corrupt` \
          returned from `encode`.",
     ),

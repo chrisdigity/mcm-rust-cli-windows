@@ -202,6 +202,9 @@ pub fn decide<M: Medium, T: Transport>(
         Command::Rename { tag, name } => {
             return before_the_gate(cmd_rename(store, tag, name.as_deref()))
         }
+        Command::Archive { tag, archived } => {
+            return before_the_gate(cmd_archive(store, tag, *archived))
+        }
         Command::Address { tag, account } => {
             return before_the_gate(cmd_address(&store, tag.as_ref(), *account, master))
         }
@@ -278,6 +281,7 @@ pub fn decide<M: Medium, T: Transport>(
         | Command::Discover { .. }
         | Command::Create { .. }
         | Command::Rename { .. }
+        | Command::Archive { .. }
         | Command::Status { .. }
         | Command::Reconcile { .. }
         | Command::Rollback { .. }
@@ -290,7 +294,7 @@ pub fn decide<M: Medium, T: Transport>(
         | Command::Import { .. }
         | Command::Entitlement { .. }
         | Command::StakeInfo { .. } => Outcome::HandledBeforeTheWallet,
-        Command::Balance => cmd_balance(&w),
+        Command::Balance { show_archived } => cmd_balance(&w, *show_archived),
         Command::Validator(v) => cmd_validator(&mut w, v, master),
         Command::Staking(s) => staking::cmd_staking(&mut w, s, master, None),
         Command::Settle { tag } => cmd_settle(&mut w, tag, master),
@@ -674,7 +678,7 @@ fn reservation_lines(spent_index: WotsIndex, reservation: &Reservation, indent: 
     out
 }
 
-fn cmd_balance<M: Medium, T: Transport>(w: &Wallet<M, T>) -> Outcome {
+fn cmd_balance<M: Medium, T: Transport>(w: &Wallet<M, T>, show_archived: bool) -> Outcome {
     // The display names, read once for the whole page: the reconciled rows
     // and the awaiting rows both show theirs.
     let mut by_tag = std::collections::BTreeMap::new();
@@ -696,17 +700,42 @@ fn cmd_balance<M: Medium, T: Transport>(w: &Wallet<M, T>) -> Outcome {
             Err(e) => return Outcome::Failed(e),
         }
     }
+    // The archive state, read once per row: it drives the listing's rules.
+    let mut accounts = Vec::with_capacity(w.accounts().len());
+    for (tag, status) in w.accounts() {
+        let archived = match w.store().archived(tag) {
+            Ok(a) => a,
+            Err(e) => return Outcome::Failed(e),
+        };
+        accounts.push(AccountLine {
+            tag: *tag,
+            status: status.clone(),
+            archived,
+        });
+    }
     Outcome::Balance {
-        accounts: w
-            .accounts()
-            .iter()
-            .map(|(tag, status)| AccountLine {
-                tag: *tag,
-                status: status.clone(),
-            })
-            .collect(),
+        accounts,
         awaiting: w.awaiting_balance().to_vec(),
+        show_archived,
         names: names::Names::from_map(by_tag),
+    }
+}
+
+/// `archive <tag>` / `unarchive <tag>`: set the account's archive state,
+/// durably, before any wallet exists. Needs no node and no reconciliation;
+/// see `Keystore::set_archived` for what the state does.
+fn cmd_archive<M: Medium>(mut store: Keystore<M>, tag: &Tag, archived: bool) -> Outcome {
+    match store.set_archived(tag, archived) {
+        Ok(_) => Outcome::Archived {
+            tag: *tag,
+            archived,
+            upgraded: store.upgraded_from(),
+        },
+        Err(Error::NoSuchAccount) => Outcome::NoAccountToArchive {
+            tag: *tag,
+            archived,
+        },
+        Err(e) => Outcome::Failed(e),
     }
 }
 

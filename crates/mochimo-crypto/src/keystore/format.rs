@@ -25,13 +25,19 @@
 //!     | stream[20] (hash of the rotation-0 public key: the key stream's
 //!                   public identity)
 //!     | wots_index u32
-//!     | pending u8      0 none / 1 reserved / 2 settled, retained
+//!     | flags u8        bit 0 reservation open, bit 1 settled block
+//!                      retained, bit 2 archived (version 3 and 4 read the
+//!                      byte as a state: 0 none / 1 reserved / 2 settled,
+//!                      retained; 2 is refused in version 3)
 //!     | spent_index u32 | digest[32]
 //!     | figures u8      0 not recorded / 1 recorded
 //!     | reserved_balance u64 | blk_to_live u64
-//!       (every field after wots_index is zero when pending == 0; the two
-//!        u64 are zero when figures == 0; spent_index + 1 == wots_index
-//!        when pending != 0)
+//!       (every field after wots_index is zero when bits 0 and 1 are both
+//!        clear; the two u64 are zero when figures == 0; spent_index + 1 ==
+//!        wots_index when a block is occupied. Normal values are 0b000,
+//!        0b001, 0b010, 0b100, 0b101 and 0b110; 0b011 and any bit above
+//!        bit 2 refuse. Byte values 0, 1 and 2 mean what they meant in
+//!        version 4, so older records upgrade byte-identically)
 //!   meta section, version 5 only, omitted when empty: a metadata-free
 //!   version-5 body is 45 + 195*count bytes, exactly a version-4 body.
 //!     meta_count u16
@@ -326,11 +332,14 @@ pub struct Pending {
 /// `pending` and `settled` are separate fields so a retained settled block
 /// is never mistaken for an open reservation: `persist_advance` refuses on
 /// `pending` alone. Both `Some` is illegal; the file cannot express it and
-/// [`encode`] refuses it.
+/// [`encode`] refuses it. `archived` is the record's bit 2 (version 5): a
+/// set-aside account that stays watched, refused for sending, and reversible
+/// at any time.
 pub(crate) struct Slot {
     pub(crate) account: Account,
     pub(crate) pending: Option<Pending>,
     pub(crate) settled: Option<Pending>,
+    pub(crate) archived: bool,
 }
 
 /// What the encoder reads per record: the account by reference plus the
@@ -342,6 +351,9 @@ pub(crate) struct RecordRef<'a> {
     pub(crate) wots_index: WotsIndex,
     pub(crate) pending: Option<Pending>,
     pub(crate) settled: Option<Pending>,
+    /// The record's bit 2. Written only in version 5; version 3 and 4
+    /// records have no archive state.
+    pub(crate) archived: bool,
 }
 
 /// The parsed state: generation, the sorted slots and the meta section.
@@ -527,6 +539,10 @@ pub(crate) fn encode(
             (None, Some(s)) => (2u8, Some(s)),
             _ => (0u8, None),
         };
+        // Bit 2 is the archive flag, orthogonally: it composes with both
+        // block bits, and 0b011 stays unreachable because the pair above is
+        // refused.
+        let flags = state | ((r.archived as u8) << 2);
         // The parser's relation, `spent_index + 1 == wots_index` for any
         // occupied block, checked before sealing so a writer bug is not
         // sealed as authenticated garbage. `RecordRef` carries the two
@@ -575,7 +591,7 @@ pub(crate) fn encode(
         image.extend_from_slice(&r.wots_index.get().to_le_bytes());
         match block {
             None => {
-                image.push(0);
+                image.push(flags);
                 image.extend_from_slice(&[0u8; 4]);
                 image.extend_from_slice(&[0u8; 32]);
                 // Figures flag and both values are zero when no block is
@@ -585,7 +601,7 @@ pub(crate) fn encode(
                 image.extend_from_slice(&[0u8; 8]);
             }
             Some(p) => {
-                image.push(state);
+                image.push(flags);
                 image.extend_from_slice(&p.spent_index.get().to_le_bytes());
                 image.extend_from_slice(&p.digest);
                 match p.figures {
@@ -987,10 +1003,13 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
             Some((flag, reserved_balance, blk_to_live))
         };
 
-        // Canonical rules: the state byte is 0, 1 or 2 (2 only in version 4);
-        // every block field is zero when no block is occupied;
-        // `spent_index + 1 == wots_index` when one is; the figures flag is 0
-        // or 1, with zero figures when 0.
+        // Canonical rules. Version 5 reads the byte as a flags byte: bits 0
+        // and 1 key the same zero-enforcement and relation rules version 4
+        // keyed on the state byte's values, bit 2 is the archive flag, and
+        // the odd states (0b011, any bit above bit 2) refuse the file --
+        // ticket 04 refines them into per-account locks. Version 3 and 4
+        // read the byte as the state byte, 0, 1 or 2 (2 only in version 4),
+        // exactly as shipped.
         let figures = match figures_bytes {
             None => None,
             Some((0, 0, 0)) => None,
@@ -1011,17 +1030,26 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
                 })
             }
         };
-        let (pending, settled) = match pending_flag {
-            0 => {
-                if spent_index != 0 || digest != [0u8; 32] || figures_bytes.is_some_and(|(fl, _, _)| fl != 0) {
+        let (pending, settled, archived) = if f.version == VERSION {
+            if pending_flag & !0b111 != 0 || pending_flag == 0b011 {
+                return Err(Error::Corrupt {
+                    what: "pending flag",
+                    offset: record_offset,
+                });
+            }
+            let archived = pending_flag & 0b100 != 0;
+            let (pending, settled) = if pending_flag & 0b011 == 0 {
+                if spent_index != 0
+                    || digest != [0u8; 32]
+                    || figures_bytes.is_some_and(|(fl, _, _)| fl != 0)
+                {
                     return Err(Error::Corrupt {
                         what: "pending fields not zero while pending == 0",
                         offset: record_offset,
                     });
                 }
                 (None, None)
-            }
-            1 | 2 if pending_flag == 1 || f.version != V3_VERSION => {
+            } else if pending_flag & 0b011 == 0b001 {
                 if spent_index.checked_add(1) != Some(wots_index.get()) {
                     return Err(Error::Corrupt {
                         what: "pending index does not precede wots_index by one",
@@ -1033,18 +1061,69 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
                     digest,
                     figures,
                 };
-                if pending_flag == 1 {
-                    (Some(block), None)
-                } else {
-                    (None, Some(block))
+                (Some(block), None)
+            } else if pending_flag & 0b011 == 0b010 {
+                if spent_index.checked_add(1) != Some(wots_index.get()) {
+                    return Err(Error::Corrupt {
+                        what: "pending index does not precede wots_index by one",
+                        offset: record_offset,
+                    });
                 }
-            }
-            _ => {
+                let block = Pending {
+                    spent_index: WotsIndex::from_raw(spent_index),
+                    digest,
+                    figures,
+                };
+                (None, Some(block))
+            } else {
+                // 0b011, refused above; kept as a `Result` arm so the
+                // parser holds no panic path.
                 return Err(Error::Corrupt {
                     what: "pending flag",
                     offset: record_offset,
-                })
-            }
+                });
+            };
+            (pending, settled, archived)
+        } else {
+            let (pending, settled) = match pending_flag {
+                0 => {
+                    if spent_index != 0
+                        || digest != [0u8; 32]
+                        || figures_bytes.is_some_and(|(fl, _, _)| fl != 0)
+                    {
+                        return Err(Error::Corrupt {
+                            what: "pending fields not zero while pending == 0",
+                            offset: record_offset,
+                        });
+                    }
+                    (None, None)
+                }
+                1 | 2 if pending_flag == 1 || f.version != V3_VERSION => {
+                    if spent_index.checked_add(1) != Some(wots_index.get()) {
+                        return Err(Error::Corrupt {
+                            what: "pending index does not precede wots_index by one",
+                            offset: record_offset,
+                        });
+                    }
+                    let block = Pending {
+                        spent_index: WotsIndex::from_raw(spent_index),
+                        digest,
+                        figures,
+                    };
+                    if pending_flag == 1 {
+                        (Some(block), None)
+                    } else {
+                        (None, Some(block))
+                    }
+                }
+                _ => {
+                    return Err(Error::Corrupt {
+                        what: "pending flag",
+                        offset: record_offset,
+                    })
+                }
+            };
+            (pending, settled, false)
         };
 
         let record = match kind {
@@ -1120,6 +1199,7 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
                 account,
                 pending,
                 settled,
+                archived,
             },
         );
     }
@@ -1333,6 +1413,7 @@ mod tests {
                 wots_index: a.wots_index(),
                 pending: *p,
                 settled: None,
+                archived: false,
             })
             .collect()
     }
@@ -2103,6 +2184,20 @@ mod tests {
     const V5_CUSTOM_KEYS_SNAPSHOT: &[u8; 391] =
         include_bytes!("../../testdata/keystore_v5_custom_keys_snapshot.bin");
 
+    /// [`V5_CUSTOM_KEYS_SNAPSHOT`] with the account archived through
+    /// `set_archived` after it was named "savings". 342 bytes = the bare
+    /// store plus its 35-byte meta section; generation 4; the record's
+    /// flags byte is `0b100`.
+    const V5_ARCHIVED_SNAPSHOT: &[u8; 342] =
+        include_bytes!("../../testdata/keystore_v5_archived_snapshot.bin");
+
+    /// [`V5_SNAPSHOT`] with an open reservation (`persist_advance`, the
+    /// v3-reservation capture's digest and figures) and the account then
+    /// archived: the record's flags byte is `0b101`, no meta section.
+    /// 307 bytes, generation 4.
+    const V5_ARCHIVED_RESERVED_SNAPSHOT: &[u8; 307] =
+        include_bytes!("../../testdata/keystore_v5_archived_reserved_snapshot.bin");
+
     /// The key the captured v3 reservation was sealed under: the test
     /// harness's password and salt at `CHEAP_FOR_TESTS`. Derived once and
     /// cached. The version-5 captures are sealed under it too.
@@ -2614,6 +2709,7 @@ mod tests {
             wots_index: WotsIndex::from_raw(1),
             pending: Some(at_zero(Some(figures))),
             settled: None,
+            archived: false,
         }];
         let image = seal_at(&consistent, 3);
         let parsed = parse_with_key(&image, test_key()).expect(
@@ -2643,6 +2739,7 @@ mod tests {
             wots_index: WotsIndex::from_raw(1),
             pending: Some(at_zero(None)),
             settled: None,
+            archived: false,
         }];
         let parsed = parse_with_key(&seal_at(&migrated, 4), test_key()).expect("the migrated shape seals and parses");
         assert_eq!(
@@ -2660,6 +2757,7 @@ mod tests {
             wots_index: WotsIndex::from_raw(1),
             pending: None,
             settled: Some(at_zero(Some(figures))),
+            archived: false,
         }];
         let parsed = parse_with_key(&seal_at(&settled, 5), test_key()).expect("a settled block seals and parses");
         let slot = parsed.slots.get(tag).expect("in the parsed state");
@@ -2690,6 +2788,7 @@ mod tests {
                     wots_index: WotsIndex::from_raw(wots),
                     pending,
                     settled,
+                    archived: false,
                 }];
                 let err = encode(&bad, &Meta::new(), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
                 assert!(
@@ -2753,6 +2852,7 @@ mod tests {
                 wots_index: WotsIndex::from_raw(2),
                 pending,
                 settled,
+                archived: false,
             }]
         };
         let err = encode(&record(Some(block), Some(block)), &Meta::new(), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
@@ -2777,6 +2877,104 @@ mod tests {
             assert_eq!((slot.pending, slot.settled), (pending, settled), "the {what} half did not round-trip");
         }
         println!("  encode: both blocks in one record refused before sealing; each half alone round-trips");
+    }
+
+    /// The record's flags byte at the byte seam: bit 2 is the archive flag,
+    /// it composes with the two block bits, and the odd states refuse the
+    /// file, shipped-style (ticket 04 refines them into per-account locks).
+    ///
+    /// * An archived record encodes as 0b100 with no block, 0b101 with an
+    ///   open reservation, 0b110 with a retained settled block, and parses
+    ///   back to the same blocks and the same archive state.
+    /// * Values 0, 1 and 2 decode exactly as version 4 decoded them, which
+    ///   is why a v4 record upgrades byte-identically; the crossing's own
+    ///   proof lives in `tests/keystore.rs`.
+    /// * 0b011 and any bit above bit 2 refuse the file as `Corrupt`, the
+    ///   shipped refusal this version still uses for an odd state.
+    /// * Setting the archive bit changes exactly one byte of the image: the
+    ///   record's other fields carry no opinion about it.
+    ///
+    /// Not under Miri: the WOTS+ key generations are too slow under the
+    /// interpreter.
+    #[cfg(not(miri))]
+    #[test]
+    fn the_flags_byte_carries_the_archive_bit_and_refuses_the_odd_states() {
+        let (tag, account) = one_account();
+        let block = Pending {
+            spent_index: WotsIndex::from_raw(1),
+            digest: [0xD2; 32],
+            figures: Some(Figures {
+                reserved_balance: 1,
+                blk_to_live: 0,
+            }),
+        };
+        let record = |archived: bool, pending: Option<Pending>, settled: Option<Pending>| {
+            [RecordRef {
+                tag: *tag,
+                account,
+                wots_index: WotsIndex::from_raw(2),
+                pending,
+                settled,
+                archived,
+            }]
+        };
+
+        // The three composed states encode and parse back, blocks intact.
+        for (flags, pending, settled) in [
+            (0b100u8, None, None),
+            (0b101, Some(block), None),
+            (0b110, None, Some(block)),
+        ] {
+            let image = seal_at_with(&record(true, pending, settled), &Meta::new(), 3);
+            let at = BODY_HEADER_LEN + PENDING_FLAG_OFF;
+            let plain = decrypted_body(&image, test_key());
+            assert_eq!(
+                plain[at], flags,
+                "the archived record with {pending:?}/{settled:?} did not encode as flags {flags:#05b}"
+            );
+            let parsed = parse_with_key(&image, test_key())
+                .unwrap_or_else(|e| panic!("flags {flags:#05b} did not parse: {e}"));
+            let slot = parsed.slots.get(tag).expect("the parsed slot");
+            assert!(slot.archived, "flags {flags:#05b} parsed as not archived");
+            assert_eq!((slot.pending, slot.settled), (pending, settled), "flags {flags:#05b} did not keep its blocks");
+        }
+
+        // Values 0, 1 and 2 decode as version 4 decoded them: bit 2 clear.
+        let image = seal_at_with(&record(false, Some(block), None), &Meta::new(), 3);
+        let plain = decrypted_body(&image, test_key());
+        assert_eq!(plain[BODY_HEADER_LEN + PENDING_FLAG_OFF], 0b001, "an unarchived reservation did not encode as 1");
+        let parsed = parse_with_key(&image, test_key()).expect("0b001 did not parse");
+        let slot = parsed.slots.get(tag).expect("the parsed slot");
+        assert!(!slot.archived, "0b001 parsed as archived");
+        assert_eq!((slot.pending, slot.settled), (Some(block), None), "0b001 did not decode as version 4 does");
+
+        // The odd states refuse the file: 0b011 claims both blocks, and any
+        // bit above bit 2 is a state this build does not define.
+        let good = seal_at_with(&record(false, None, None), &Meta::new(), 3);
+        let at = BODY_HEADER_LEN + PENDING_FLAG_OFF;
+        for flags in [0b011u8, 0b1000, 0b1001, 0b1111] {
+            let odd = reseal(&good, |p| p[at] = flags);
+            assert!(
+                matches!(
+                    parse_with_key(&odd, test_key()),
+                    Err(Error::Corrupt { what: "pending flag", .. })
+                ),
+                "flags {flags:#05b} was not refused as an unknown state"
+            );
+        }
+
+        // Setting bit 2 alone changes exactly one byte: flags 0b000 ->
+        // 0b100 with every other record byte identical.
+        let archived = seal_at_with(&record(true, None, None), &Meta::new(), 3);
+        let plain_good = decrypted_body(&good, test_key());
+        let plain_archived = decrypted_body(&archived, test_key());
+        assert_eq!(plain_good.len(), plain_archived.len(), "the archive bit changed the record's length");
+        let diffs: Vec<usize> = (0..plain_good.len()).filter(|&i| plain_good[i] != plain_archived[i]).collect();
+        assert_eq!(diffs, vec![at], "the archive bit changed bytes other than the flags byte: {diffs:?}");
+        println!(
+            "  flags byte: 0b100, 0b101 and 0b110 carry the archive bit beside both block bits; \
+             0b011 and bits above bit 2 refuse the file; setting bit 2 changes one byte"
+        );
     }
 
     /// The meta section rides inside the ciphertext, after the records, and
@@ -3077,6 +3275,7 @@ mod tests {
                 wots_index: slot.account.wots_index(),
                 pending: slot.pending,
                 settled: slot.settled,
+                archived: slot.archived,
             })
             .collect();
         let resealed = encode(
@@ -3197,6 +3396,12 @@ mod tests {
     ///   generation 6, and the meta section is exactly 84 bytes: the count,
     ///   one account frame, the name entry, and the three custom entries in
     ///   canonical order.
+    /// * `keystore_v5_archived_snapshot.bin`: the same store with the name
+    ///   "savings" and the account archived; generation 4, a 35-byte meta
+    ///   section, and the record's flags byte 0b100.
+    /// * `keystore_v5_archived_reserved_snapshot.bin`: the same store with
+    ///   an open reservation and the account archived; generation 4, no
+    ///   meta section, and the record's flags byte 0b101.
     ///
     /// Each is parsed with the captured key, the harness's password and
     /// salt at `CHEAP_FOR_TESTS` -- the same derivation `captured_key` does
@@ -3296,13 +3501,47 @@ mod tests {
             Some(&[1u8, 2, 3, 0xFF][..]),
             "the captured custom value did not read back as the opaque bytes that were written"
         );
+
+        // The archived capture: the record's flags byte is 0b100 under a
+        // name, and the archive state reads back.
+        assert_eq!(u16::from_le_bytes([V5_ARCHIVED_SNAPSHOT[8], V5_ARCHIVED_SNAPSHOT[9]]), VERSION, "the archived capture is not version 5");
+        assert_eq!(V5_ARCHIVED_SNAPSHOT.len(), 307 + 35, "the archived capture is not the bare store plus its 35-byte meta section");
+        let plain = decrypted_body(V5_ARCHIVED_SNAPSHOT, captured_key());
+        assert_eq!(plain.len(), meta_at + 35, "the archived body is not the record plus 35 meta bytes");
+        assert_eq!(plain[BODY_HEADER_LEN + PENDING_FLAG_OFF], 0b100, "the archived capture's flags byte is not 0b100");
+        assert_eq!(&plain[meta_at + 24..meta_at + 33], &[1u8, 0, 7, 0, b's', b'a', b'v', b'i', b'n'], "the archived capture's name entry is not key 1, length 7, the start of savings");
+        assert_eq!(&plain[meta_at + 33..meta_at + 35], b"gs", "the archived capture's name entry does not end in gs");
+        let parsed = parse_with_key(V5_ARCHIVED_SNAPSHOT, captured_key()).expect("the archived capture parses");
+        assert_eq!(parsed.generation, 4, "create, adopt, add, the name, the archive: the fourth commit after the empty image");
+        let slot = parsed.slots.get(&IMPORTED_TAG).expect("the archived capture's slot");
+        assert!(slot.archived, "the captured archive state did not read back");
+        assert_eq!((slot.pending, slot.settled), (None, None), "the archived capture carries a block");
+
+        // The archived-with-reservation capture: flags 0b101, no meta
+        // section, the reservation whole beside the archive bit.
+        assert_eq!(u16::from_le_bytes([V5_ARCHIVED_RESERVED_SNAPSHOT[8], V5_ARCHIVED_RESERVED_SNAPSHOT[9]]), VERSION, "the archived-reserved capture is not version 5");
+        assert_eq!(V5_ARCHIVED_RESERVED_SNAPSHOT.len(), 307, "the archived-reserved capture grew a meta section");
+        let plain = decrypted_body(V5_ARCHIVED_RESERVED_SNAPSHOT, captured_key());
+        assert_eq!(plain[BODY_HEADER_LEN + PENDING_FLAG_OFF], 0b101, "the archived-reserved capture's flags byte is not 0b101");
+        let parsed = parse_with_key(V5_ARCHIVED_RESERVED_SNAPSHOT, captured_key()).expect("the archived-reserved capture parses");
+        assert_eq!(parsed.generation, 4, "create, adopt, add, the reservation, the archive: the fourth commit after the empty image");
+        let slot = parsed.slots.get(&IMPORTED_TAG).expect("the archived-reserved capture's slot");
+        assert!(slot.archived, "the captured archive state did not read back");
+        let pending = slot.pending.expect("the captured reservation is gone");
+        assert_eq!(pending.spent_index.get(), 0, "the captured reservation is not at index 0");
+        assert_eq!(pending.digest, [0xD1; 32], "the captured reservation's digest is not the capture recipe's");
+        assert_eq!(pending.figures.map(|f| f.reserved_balance), Some(5_000_000), "the captured reservation's figures are not the capture recipe's");
+
         println!(
             "  v5 captures: {} bytes with no meta section, {} with one name, {} with one name and \
-             three custom keys, each parsed under the captured key with the table row's \
+             three custom keys, {} archived under a name (flags 0b100), {} archived with an open \
+             reservation (flags 0b101), each parsed under the captured key with the table row's \
              generation, record and entries",
             V5_SNAPSHOT.len(),
             V5_NAMED_SNAPSHOT.len(),
-            V5_CUSTOM_KEYS_SNAPSHOT.len()
+            V5_CUSTOM_KEYS_SNAPSHOT.len(),
+            V5_ARCHIVED_SNAPSHOT.len(),
+            V5_ARCHIVED_RESERVED_SNAPSHOT.len()
         );
     }
 }

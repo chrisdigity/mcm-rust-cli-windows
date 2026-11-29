@@ -38,11 +38,20 @@ fn upgrade(upgraded: Upgraded) -> String {
 fn balance(
     accounts: &[AccountLine],
     awaiting: &[AwaitingBalance],
+    show_archived: bool,
     names: &super::names::Names,
 ) -> Report {
     if accounts.is_empty() && awaiting.is_empty() {
         return Report::ok("no accounts in this store.".into());
     }
+    let is_archived = |row: &Row<'_>| match row {
+        Row::Reconciled(line) => line.archived,
+        Row::Awaiting(_) => false,
+    };
+    let holds_balance = |row: &Row<'_>| match row {
+        Row::Reconciled(line) => line.status.balance() > 0,
+        Row::Awaiting(_) => false,
+    };
     let mut out = String::new();
     // Reconciled and awaiting accounts are merged in tag order, the store's
     // own order; both arrive sorted, so a merge by tag keeps the whole list
@@ -56,40 +65,69 @@ fn balance(
         rows.push(Row::Reconciled(line));
     }
     rows.extend(rest.map(Row::Awaiting));
-    for row in &rows {
-        let (tag, name) = match row {
-            Row::Awaiting(a) => (&a.tag, names.get(&a.tag)),
-            Row::Reconciled(line) => (&line.tag, names.get(&line.tag)),
-        };
-        match row {
-            Row::Awaiting(_) => {
-                match balance_row(&mut out, tag, 0, 0, "awaiting balance", name) {
-                    Ok(()) => {}
-                    Err(report) => return report,
+    // The listing rules: archived accounts are hidden behind one count line,
+    // everything shows with the flag, and an archived account that holds
+    // balance force-appears in a marked section either way, so money
+    // reappearing cannot be missed.
+    let (active, hidden): (Vec<&Row<'_>>, Vec<&Row<'_>>) = rows
+        .iter()
+        .partition(|row| !is_archived(row) || show_archived);
+    let (hidden_with_balance, hidden_rest): (Vec<&Row<'_>>, Vec<&Row<'_>>) =
+        hidden.into_iter().partition(|row| holds_balance(row));
+    let shown = |list: &[&Row<'_>], out: &mut String| -> Option<Report> {
+        for row in list {
+            let (tag, name) = match row {
+                Row::Awaiting(a) => (&a.tag, names.get(&a.tag)),
+                Row::Reconciled(line) => (&line.tag, names.get(&line.tag)),
+            };
+            match row {
+                Row::Awaiting(_) => {
+                    if let Err(report) = balance_row(out, tag, 0, 0, "awaiting balance", name) {
+                        return Some(report);
+                    }
                 }
-            }
-            Row::Reconciled(AccountLine { tag, status, .. }) => {
-                match balance_row(
-                    &mut out,
-                    tag,
-                    status.balance(),
-                    status.index().get(),
-                    &state_of(status),
-                    name,
-                ) {
-                    Ok(()) => {}
-                    Err(report) => return report,
-                }
-                if let AccountStatus::SpendOutstanding {
-                    spent_index,
-                    reservation,
-                    ..
-                } = status
-                {
-                    out.push_str(&reservation_lines(*spent_index, reservation, "    "));
+                Row::Reconciled(AccountLine { tag, status, archived }) => {
+                    let state = if *archived {
+                        format!("ARCHIVED, {}", state_of(status))
+                    } else {
+                        state_of(status)
+                    };
+                    if let Err(report) = balance_row(out, tag, status.balance(), status.index().get(), &state, name) {
+                        return Some(report);
+                    }
+                    if let AccountStatus::SpendOutstanding {
+                        spent_index,
+                        reservation,
+                        ..
+                    } = status
+                    {
+                        out.push_str(&reservation_lines(*spent_index, reservation, "    "));
+                    }
                 }
             }
         }
+        None
+    };
+    if let Some(report) = shown(&active, &mut out) {
+        return report;
+    }
+    if !hidden_with_balance.is_empty() {
+        out.push_str(
+            "\nARCHIVED, WITH BALANCE: an account set aside that the chain still pays. It is \
+             listed here so money reappearing cannot be missed; it starts no new spend until it \
+             is unarchived.\n",
+        );
+        if let Some(report) = shown(&hidden_with_balance, &mut out) {
+            return report;
+        }
+    }
+    if !hidden_rest.is_empty() {
+        out.push_str(&format!(
+            "\n{} archived account(s) with no balance are not listed; `balance --show-archived` \
+             shows them. They are still watched, and an account that receives funds force-appears \
+             here.\n",
+            hidden_rest.len()
+        ));
     }
     if !awaiting.is_empty() {
         out.push_str(
@@ -199,9 +237,34 @@ fn outcome(outcome: &Outcome) -> Report {
         Outcome::Balance {
             accounts: a,
             awaiting,
+            show_archived,
             names,
-        } => balance(a, awaiting, names),
+        } => balance(a, awaiting, *show_archived, names),
         Outcome::Accounts { held } => accounts(held),
+
+        Outcome::Archived {
+            tag,
+            archived,
+            upgraded,
+        } => match destination(tag) {
+            Err(e) => cannot_render(tag, &e),
+            Ok(dest) => {
+                let what = if *archived {
+                    format!(
+                        "archived account {dest}: it is set aside and starts no new spend"
+                    )
+                } else {
+                    format!("unarchived account {dest}: it is working again")
+                };
+                Report::ok(format!(
+                    "{what}\n\nAn archived account disappears from the default `balance` list, is \
+                     still watched by reconciliation, keeps its address, and force-appears there \
+                     the moment the chain shows it a balance. `unarchive {dest}` reverses this; \
+                     the account's keys and history were never touched.{}",
+                    upgrade(*upgraded)
+                ))
+            }
+        },
 
         Outcome::Address {
             tag,
@@ -345,6 +408,14 @@ fn outcome(outcome: &Outcome) -> Report {
              cannot be mistaken for somewhere to send funds. Nothing was renamed.\n  `address` \
              with no argument lists what is here, and `balance` shows each account's name.",
             hex_bytes(tag)
+        )),
+
+        Outcome::NoAccountToArchive { tag, archived } => Report::refused(format!(
+            "no account for the tag {} in this store -- that is the tag you named, in hex so it \
+             cannot be mistaken for somewhere to send funds. Nothing was {}.\n  `balance \
+             --show-archived` lists the archived accounts this store holds.",
+            hex_bytes(tag),
+            if *archived { "archived" } else { "unarchived" }
         )),
 
         Outcome::NoMasterSeed => Report::refused(

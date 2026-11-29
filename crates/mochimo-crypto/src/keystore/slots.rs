@@ -321,6 +321,7 @@ mod tests {
                 wots_index: account.wots_index(),
                 pending: None,
                 settled: None,
+                archived: false,
             })
             .collect();
         records.sort_by_key(|record| record.tag);

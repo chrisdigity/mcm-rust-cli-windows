@@ -201,6 +201,13 @@ pub enum Error {
     },
     /// `persist_settled` with nothing pending.
     NothingPending,
+    /// The account is archived: the send gate refuses to open a reservation
+    /// on it. Not part of the corruption taxonomy: a normal domain refusal.
+    /// The account keeps being watched, its address displays, and
+    /// `set_archived(false)` reverses it.
+    AccountArchived {
+        tag: [u8; 20],
+    },
     /// A commit failed part-way, so memory and disk may disagree. Every later
     /// call is refused; drop the handle and reopen from disk. The write is
     /// never retried: after an fsync error the kernel may have discarded the
@@ -701,6 +708,14 @@ impl fmt::Display for Error {
                  advancing again"
             ),
             Error::NothingPending => f.write_str("keystore: nothing is pending for that tag"),
+            Error::AccountArchived { tag } => write!(
+                f,
+                "the account 0x{} is archived: it is set aside and starts no new spend. Its \
+                 address still displays and its balance is still reported; `unarchive 0x{}` \
+                 reverses it",
+                tag.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                tag.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            ),
             Error::Poisoned { first } => write!(
                 f,
                 "keystore poisoned by an earlier failure ({first}); memory and disk may \

@@ -58,8 +58,22 @@ pub enum Command {
         /// spelled `--clear`.
         name: Option<String>,
     },
-    /// Every account, as reconciliation found it.
-    Balance,
+    /// Set the account under `tag` aside, or bring it back. Needs no node
+    /// and no reconciliation: the archive state is the record's bit 2, and
+    /// the archived account keeps being watched, keeps its address display,
+    /// and starts no new spend until it is unarchived.
+    Archive {
+        tag: Tag,
+        /// `true` archives, `false` unarchives.
+        archived: bool,
+    },
+    /// Every account, as reconciliation found it. Archived accounts are
+    /// hidden behind one count line, unless `--show-archived` lists them or
+    /// one holds balance, which force-appears it in a marked section.
+    Balance {
+        /// List every archived account as well (`--show-archived`).
+        show_archived: bool,
+    },
     /// Where to receive. With a tag, the address that tag will next present;
     /// without one, every account in the store (needs neither a node nor the
     /// master seed). With `--account N` (exclusive with a tag), the
@@ -265,12 +279,12 @@ impl Command {
     /// missing `--node` exactly when this is true.
     ///
     /// The match has no wildcard arm, so a new verb must decide here. Only
-    /// `create`, `add`, `address` and `rename` answer `false`: they open no
-    /// wallet and send no request.
+    /// `create`, `add`, `address`, `rename` and the archive state changes
+    /// answer `false`: they open no wallet and send no request.
     pub fn needs_node(&self) -> bool {
         match self {
-            Command::Create { .. } | Command::Add { .. } | Command::Address { .. } | Command::Rename { .. } => false,
-            Command::Balance
+            Command::Create { .. } | Command::Add { .. } | Command::Address { .. } | Command::Rename { .. } | Command::Archive { .. } => false,
+            Command::Balance { .. }
             | Command::Send(_)
             | Command::Settle { .. }
             | Command::Resign(_)
@@ -393,6 +407,11 @@ tawara -h | --help | help
                                            it. Any UTF-8 text of 1 to 128 bytes, no
                                            NUL, no control byte. Names are stored
                                            encrypted with the records. Needs no chain
+  archive <tag>                            set an account aside. An archived account
+                                           is hidden from the balance list, still
+                                           watched, refused for sending, and
+                                           reversible at any time. Needs no chain
+  unarchive <tag>                          bring a set-aside account back
   address [<tag> | --account <N>]          where to receive. With no argument, every
                                            account in the store -- no node, and no
                                            phrase. With a tag, that account's address
@@ -401,7 +420,11 @@ tawara -h | --help | help
                                            from its seed and not stored: fund it, then
                                            `restore --account N` adds it. Works before
                                            the account has any funds
-  balance                                  every account, as reconciliation found it
+  balance [--show-archived]                every account, as reconciliation found it.
+                                           Archived accounts are hidden behind one
+                                           count line; --show-archived lists them all,
+                                           and an archived account that holds balance
+                                           force-appears in its own section
   send <tag> <to> <amount> [<to> <amount> ...] [--fee N] [--btl N] [--ref TEXT]
        [--expect-balance N]
   send <tag> --destinations <path> [--fee N] [--btl N] [--expect-balance N]
@@ -586,7 +609,8 @@ index walked costs one key derivation: name a number near where the account is. 
 `--scan-to`, `restore` and `status` walk 0..=9999, which is what the only other wallet
 for this chain walks; a search that finds nothing pays for all ten thousand, about
 sixteen seconds, and a search that finds the account stops there and pays nothing.
-create, add, address and rename need no `--node`; every other command asks a node before it
+create, add, address, rename and the archive state changes need no `--node`; every other
+command asks a node before it
 runs and requires one. An `http://` node off the loopback interface needs
 `--allow-plaintext-node`: the node's answers drive reconciliation and the amounts a
 spend is built from, and on a plaintext link anyone on the path can rewrite them.
@@ -1467,8 +1491,20 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgv, Usage> {
 
     let command = match verb.as_str() {
         "balance" => {
-            reject_unknown_flags(&rest, &[], &[])?;
-            Command::Balance
+            reject_unknown_flags(&rest, &["--show-archived"], &[])?;
+            Command::Balance {
+                show_archived: bare_flag(&rest, "--show-archived"),
+            }
+        }
+        "archive" => {
+            let tag = leading_tag(&rest, "archive")?;
+            reject_unknown_flags(rest.get(1..).unwrap_or(&[]), &[], &[])?;
+            Command::Archive { tag, archived: true }
+        }
+        "unarchive" => {
+            let tag = leading_tag(&rest, "unarchive")?;
+            reject_unknown_flags(rest.get(1..).unwrap_or(&[]), &[], &[])?;
+            Command::Archive { tag, archived: false }
         }
         "create" => {
             reject_unknown_flags(&rest, &["--name"], &["--from-phrase"])?;

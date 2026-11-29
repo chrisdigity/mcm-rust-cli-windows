@@ -277,6 +277,10 @@ pub struct AccountView {
     /// The display name, when the account has one. Lives in the meta
     /// section, not the record; see [`Keystore::set_display_name`].
     pub name: Option<String>,
+    /// The record's archive state (version 5, bit 2): a set-aside account
+    /// that is still watched, refused for sending, and reversible at any
+    /// time; see [`Keystore::set_archived`].
+    pub archived: bool,
 }
 
 enum State {
@@ -529,6 +533,17 @@ impl Keystore<Disk> {
     pub fn open(dir: &Path, unlock: &Unlock<'_>) -> Result<Self> {
         Self::open_with(dir, Disk, unlock)
     }
+}
+
+/// The per-record values one committing caller overrides for one tag;
+/// every other record keeps its slot's own values. `archived` is `None`
+/// when the commit does not touch the archive bit.
+struct Over<'a> {
+    tag: &'a Tag,
+    wots_index: WotsIndex,
+    pending: Option<Pending>,
+    settled: Option<Pending>,
+    archived: Option<bool>,
 }
 
 impl<M: Medium> Keystore<M> {
@@ -866,6 +881,7 @@ impl<M: Medium> Keystore<M> {
             pending: slot.pending,
             settled: slot.settled,
             name,
+            archived: slot.archived,
         }))
     }
 
@@ -1034,15 +1050,25 @@ impl<M: Medium> Keystore<M> {
     /// name keep their own `pending` and `settled`.
     fn records_with<'a>(
         slots: &'a BTreeMap<Tag, Slot>,
-        over: Option<(&Tag, WotsIndex, Option<Pending>, Option<Pending>)>,
+        over: Option<Over<'_>>,
         extra: Option<(&'a Account, Tag)>,
     ) -> Vec<RecordRef<'a>> {
         let mut out: Vec<RecordRef<'a>> = slots
             .iter()
             .map(|(tag, slot)| {
-                let (wots_index, pending, settled) = match over {
-                    Some((t, i, p, s)) if t == tag => (i, p, s),
-                    _ => (slot.account.wots_index(), slot.pending, slot.settled),
+                let (wots_index, pending, settled, archived) = match &over {
+                    Some(o) if o.tag == tag => (
+                        o.wots_index,
+                        o.pending,
+                        o.settled,
+                        o.archived.unwrap_or(slot.archived),
+                    ),
+                    _ => (
+                        slot.account.wots_index(),
+                        slot.pending,
+                        slot.settled,
+                        slot.archived,
+                    ),
                 };
                 RecordRef {
                     tag: *tag,
@@ -1050,6 +1076,7 @@ impl<M: Medium> Keystore<M> {
                     wots_index,
                     pending,
                     settled,
+                    archived,
                 }
             })
             .collect();
@@ -1060,6 +1087,7 @@ impl<M: Medium> Keystore<M> {
                 wots_index: account.wots_index(),
                 pending: None,
                 settled: None,
+                archived: false,
             });
             out.sort_by_key(|r| r.tag);
         }
@@ -1126,6 +1154,7 @@ impl<M: Medium> Keystore<M> {
                 account,
                 pending: None,
                 settled: None,
+                archived: false,
             },
         );
         Ok(())
@@ -1182,11 +1211,15 @@ impl<M: Medium> Keystore<M> {
     ///
     /// # Errors
     ///
-    /// `Error::NoSuchAccount` for an unknown tag; `Error::PendingUnresolved`
-    /// while a reservation is open.
+    /// `Error::NoSuchAccount` for an unknown tag; `Error::AccountArchived`
+    /// for an archived account, which starts no new spend;
+    /// `Error::PendingUnresolved` while a reservation is open.
     pub fn persist_advance(&mut self, tag: &Tag, digest: &[u8; 32], figures: Figures) -> Result<AdvanceReceipt> {
         let (generation, slots, _) = self.live()?;
         let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
+        if slot.archived {
+            return Err(Error::AccountArchived { tag: *tag });
+        }
         if let Some(p) = slot.pending {
             return Err(Error::PendingUnresolved {
                 spent_index: p.spent_index.get(),
@@ -1279,7 +1312,15 @@ impl<M: Medium> Keystore<M> {
         })?;
         let image = {
             let (_, slots, meta) = self.live()?;
-            self.seal(&Self::records_with(slots, Some((tag, next, pending, settled)), None), meta, next_gen)?
+            self.seal(
+                &Self::records_with(
+                    slots,
+                    Some(Over { tag, wots_index: next, pending, settled, archived: None }),
+                    None,
+                ),
+                meta,
+                next_gen,
+            )?
         };
         let durable = self.commit(&image)?;
         // Apply in memory exactly what disk now holds. An error here would
@@ -1333,7 +1374,15 @@ impl<M: Medium> Keystore<M> {
             max: u64::MAX - 1,
             got: generation,
         })?;
-        let image = self.seal(&Self::records_with(slots, Some((tag, index, None, Some(block))), None), meta, next_gen)?;
+        let image = self.seal(
+            &Self::records_with(
+                slots,
+                Some(Over { tag, wots_index: index, pending: None, settled: Some(block), archived: None }),
+                None,
+            ),
+            meta,
+            next_gen,
+        )?;
         let _durable: Durable = self.commit(&image)?;
         // Apply in memory what disk now holds; an error here poisons, as in
         // `advance_committed`.
@@ -1346,6 +1395,68 @@ impl<M: Medium> Keystore<M> {
             Ok(())
         })();
         self.poison_on(applied)
+    }
+
+    /// Archive or unarchive the account under `tag`, durably. Archiving is
+    /// the record's bit 2 (version 5): the account leaves the working list,
+    /// keeps being watched, is refused for sending
+    /// ([`Self::persist_advance`] answers [`Error::AccountArchived`]), and
+    /// is reversible at any time. An open reservation composes with it: the
+    /// in-flight spend settles through the ordinary reconciliation watch,
+    /// and only new spends are refused. Address display, status and the
+    /// read paths are unaffected.
+    ///
+    /// Setting the state the account already has commits anyway: this is an
+    /// ordinary write, and the resulting state is the same.
+    ///
+    /// # Errors
+    ///
+    /// `Error::NoSuchAccount` for a tag the store does not hold; the usual
+    /// commit refusals.
+    pub fn set_archived(&mut self, tag: &Tag, archived: bool) -> Result<Durable> {
+        let (generation, slots, meta) = self.live()?;
+        let slot = slots.get(tag).ok_or(Error::NoSuchAccount)?;
+        let next_gen = generation.checked_add(1).ok_or(Error::Range {
+            what: "keystore generation",
+            min: 0,
+            max: u64::MAX - 1,
+            got: generation,
+        })?;
+        let image = self.seal(
+            &Self::records_with(
+                slots,
+                Some(Over {
+                    tag,
+                    wots_index: slot.account.wots_index(),
+                    pending: slot.pending,
+                    settled: slot.settled,
+                    archived: Some(archived),
+                }),
+                None,
+            ),
+            meta,
+            next_gen,
+        )?;
+        let durable = self.commit(&image)?;
+        // Apply in memory what disk now holds; an error here poisons, as in
+        // `advance_committed`.
+        let applied = (|| -> Result<Durable> {
+            let (g, slots, _) = self.live_mut()?;
+            *g = next_gen;
+            slots.get_mut(tag).ok_or(Error::NoSuchAccount)?.archived = archived;
+            Ok(durable)
+        })();
+        self.poison_on(applied)
+    }
+
+    /// The account's archive state (the record's bit 2, version 5).
+    ///
+    /// # Errors
+    ///
+    /// `Error::NoSuchAccount` for a tag the store does not hold.
+    pub fn archived(&self, tag: &Tag) -> Result<bool> {
+        let (_, slots, _) = self.live()?;
+        Ok(slots.get(tag).ok_or(Error::NoSuchAccount)?.archived)
     }
 
     // ---- Per-account metadata (format version 5) ------------------------

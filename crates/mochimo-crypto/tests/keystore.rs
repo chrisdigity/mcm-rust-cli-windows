@@ -2920,3 +2920,108 @@ fn a_version_4_store_opens_unchanged_and_its_first_write_re_seals_it_as_version_
     );
 }
 
+// ---------------------------------------------------------------------------
+// Archive (format version 5, record bit 2)
+// ---------------------------------------------------------------------------
+
+/// An account can be archived and unarchived through the typed accessors,
+/// the state survives a reopen, and the archived send gate refuses
+/// `persist_advance` with the dedicated policy error while every read path
+/// keeps working. Unarchiving restores sending.
+#[test]
+fn an_account_can_be_archived_and_unarchived_and_the_send_gate_refuses_while_archived() {
+    let dir = ScratchDir::new("archive");
+    let mut ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+    let a = imported_account();
+    let tag_a = a.tag();
+    ks.add(a).unwrap_or_else(|e| panic!("{e}"));
+
+    // Not archived to start.
+    assert!(
+        !ks.archived(&tag_a).unwrap_or_else(|e| panic!("{e}")),
+        "a fresh account answered archived"
+    );
+
+    // Archive: the view carries it, and the send gate refuses with the
+    // dedicated error naming the tag.
+    let _durable = ks.set_archived(&tag_a, true).unwrap_or_else(|e| panic!("{e}"));
+    assert!(ks.archived(&tag_a).unwrap_or_else(|e| panic!("{e}")), "the archive did not set");
+    let view = ks.view(&tag_a).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert!(view.archived, "the account view does not carry the archive state");
+    let err = ks
+        .persist_advance(&tag_a, &DIGEST, FIGURES)
+        .err()
+        .unwrap_or_else(|| panic!("a send was laid out against an archived account"));
+    assert_eq!(
+        err,
+        Error::AccountArchived { tag: tag_a },
+        "the archived send gate was not the dedicated policy error: {err:?}"
+    );
+    // The refusal changed nothing: the index stands, the generation stands.
+    let view = ks.view(&tag_a).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert_eq!(view.wots_index, pos(0), "the refused advance moved the index");
+    assert_eq!(ks.generation().unwrap_or_else(|e| panic!("{e}")), 2, "the refused advance committed");
+
+    // Address display stays legal on an archived account.
+    let _addresses = ks
+        .spend_addresses(&tag_a, &KeyAccess::StoredRoot)
+        .unwrap_or_else(|e| panic!("address display was refused on an archived account: {e}"));
+
+    // Unarchive: sending works again, and the state is gone from the view.
+    let _durable = ks.set_archived(&tag_a, false).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!ks.archived(&tag_a).unwrap_or_else(|e| panic!("{e}")), "the unarchive did not clear");
+    let _receipt = ks.persist_advance(&tag_a, &DIGEST, FIGURES)
+        .unwrap_or_else(|e| panic!("a send was refused after unarchiving: {e}"));
+
+    // The state survives a reopen, both ways.
+    drop(ks);
+    let ks = reopen("archive", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        !ks.archived(&tag_a).unwrap_or_else(|e| panic!("{e}")),
+        "the cleared archive state came back from disk"
+    );
+    let view = ks.view(&tag_a).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert_eq!(view.wots_index, pos(1), "the reservation taken after unarchiving did not survive");
+}
+
+/// Archiving an account with an open reservation composes: the record holds
+/// bit 2 beside bit 0 (0b101), the in-flight spend settles through the
+/// ordinary reconciliation watch, and only new spends are refused. The
+/// settled block is retained beside the archive bit, and unarchiving while
+/// the block stands leaves it standing.
+#[test]
+fn archiving_an_account_with_an_open_reservation_composes_and_the_reservation_still_settles() {
+    let dir = ScratchDir::new("archive-reserved");
+    let mut ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+    let a = imported_account();
+    let tag_a = a.tag();
+    ks.add(a).unwrap_or_else(|e| panic!("{e}"));
+
+    // Open a reservation, then archive over it.
+    let _receipt = ks.persist_advance(&tag_a, &DIGEST, FIGURES).unwrap_or_else(|e| panic!("{e}"));
+    let _durable = ks.set_archived(&tag_a, true).unwrap_or_else(|e| panic!("{e}"));
+    let view = ks.view(&tag_a).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert!(view.archived, "the archive over a live reservation did not set");
+    assert!(view.pending.is_some(), "the archive dropped the open reservation");
+
+    // The reconciler's settle still works: the watch does not read bit 2.
+    ks.persist_settled(&tag_a).unwrap_or_else(|e| panic!("{e}"));
+    let view = ks.view(&tag_a).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert!(view.archived, "the settle dropped the archive state");
+    assert!(view.settled.is_some(), "the settle dropped the retained block");
+    assert!(view.pending.is_none(), "the settle left the reservation open");
+
+    // And a new spend is still refused while the settled block stands.
+    assert_eq!(
+        ks.persist_advance(&tag_a, &DIGEST, FIGURES).err(),
+        Some(Error::AccountArchived { tag: tag_a }),
+        "the archived gate let a new reservation through beside a retained block"
+    );
+
+    // Unarchive beside the retained block: the block is untouched.
+    let _durable = ks.set_archived(&tag_a, false).unwrap_or_else(|e| panic!("{e}"));
+    let view = ks.view(&tag_a).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert!(!view.archived, "the unarchive did not clear");
+    assert!(view.settled.is_some(), "the unarchive dropped the retained settled block");
+}
+
