@@ -3216,6 +3216,35 @@ fn orphaned_metadata_is_reported_survives_every_rewrite_and_blocks_no_account() 
         vec![ORPHAN],
         "a commit removed or renamed the orphaned metadata"
     );
+
+    // The diagnostic reader reads the orphan's values, and only them: the
+    // typed accessor keeps refusing the orphan tag, and a tag with nothing
+    // under it reads as absent.
+    assert_eq!(
+        ks.meta_value(&ORPHAN, &MetaKey::Standard(1)).unwrap_or_else(|e| panic!("{e}")),
+        Some(b"left here".to_vec()),
+        "the diagnostic reader did not read the orphaned name entry"
+    );
+    assert_eq!(
+        ks.meta_value(&ORPHAN, &MetaKey::Standard(0x00FF)).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "the diagnostic reader invented a value under a key the orphan does not carry"
+    );
+    assert_eq!(
+        ks.meta_value(&[0x77; 20], &MetaKey::Standard(1)).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "the diagnostic reader answered for a tag the store holds nothing under"
+    );
+    assert_eq!(
+        ks.display_name(&ORPHAN).err(),
+        Some(Error::NoSuchAccount),
+        "the typed accessor served an orphaned tag"
+    );
+    assert!(
+        matches!(ks.set_meta(&ORPHAN, &MetaKey::Custom("app".to_owned()), b"x"), Err(Error::NoSuchAccount)),
+        "the custom writer created metadata under an orphaned tag"
+    );
+
     drop(ks);
     let ks = reopen("orphan metadata", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(

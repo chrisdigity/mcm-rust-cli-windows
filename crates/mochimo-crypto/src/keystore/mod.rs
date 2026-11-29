@@ -1916,17 +1916,19 @@ impl<M: Medium> Keystore<M> {
     /// The value stored under any key, including standard ids this build
     /// does not assign: a newer build's entries are bytes like any other.
     /// The value is returned as stored, with no registry validation: this is
-    /// the diagnostic reader.
+    /// the diagnostic reader. Orphaned tags are readable here -- the
+    /// structured accessor names them, and this reader says what is parked
+    /// under one -- while the typed accessors keep refusing them and the
+    /// writers keep refusing to create one.
+    ///
+    /// `Ok(None)` for a tag the store holds no entry under, whether the tag
+    /// names an account or only orphaned metadata.
     ///
     /// # Errors
     ///
-    /// `Error::NoSuchAccount` for a tag the store does not hold; the store's
-    /// own read refusals.
+    /// The store's own read refusals.
     pub fn meta_value(&self, tag: &Tag, key: &MetaKey) -> Result<Option<Vec<u8>>> {
-        let (_, slots, meta) = self.live()?;
-        if !slots.contains_key(tag) {
-            return Err(Error::NoSuchAccount);
-        }
+        let (_, _, meta) = self.live()?;
         Ok(meta.get(tag).and_then(|entries| entries.get(key)).cloned())
     }
 
