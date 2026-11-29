@@ -476,11 +476,12 @@ pub(crate) fn body_len_at(version: u16, count: usize) -> Option<usize> {
 ///
 /// # Errors
 ///
-/// `Range` when there are more than [`MAX_ACCOUNTS`] records; `Malformed` when
-/// records are out of order, a record holds both an open and a settled
-/// reservation, or a reservation's `spent_index + 1 != wots_index`; `Range`
-/// for a meta key of 0 or a value that does not fit its `u16` length; and
-/// any error from the KDF parameter check or the AEAD.
+/// `Range` when there are more than [`MAX_ACCOUNTS`] records, the meta
+/// section is past its cap, or a meta value does not fit its `u16` length;
+/// `Malformed` when records are out of order, a record holds both an open
+/// and a settled reservation, a reservation's `spent_index + 1 != wots_index`,
+/// or a meta key is 0 (an invalid frame is structural; the caps are the
+/// range cases); and any error from the KDF parameter check or the AEAD.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode(
     records: &[RecordRef<'_>],
