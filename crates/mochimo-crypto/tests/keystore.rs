@@ -2753,9 +2753,13 @@ fn a_library_consumer_sets_overwrites_reads_and_unsets_custom_keys() {
         "the unset touched another account's value"
     );
 
-    // An unknown tag is refused on every path.
+    // An unknown tag reads as absent and is refused on both writing paths.
     let unknown = [0x99u8; 20];
-    assert!(matches!(ks.meta_value(&unknown, &key), Err(Error::NoSuchAccount)));
+    assert_eq!(
+        ks.meta_value(&unknown, &key).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "the diagnostic reader answered for a tag nothing is stored under"
+    );
     assert!(matches!(ks.set_meta(&unknown, &key, b"x"), Err(Error::NoSuchAccount)));
     assert!(matches!(ks.remove_meta(&unknown, &key), Err(Error::NoSuchAccount)));
 
