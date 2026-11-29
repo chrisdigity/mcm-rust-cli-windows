@@ -1395,10 +1395,12 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
 /// The whole section is bounded by [`MAX_META_SECTION_LEN`] before anything
 /// in it is parsed: the bound is what an untrusted file's worst case costs.
 /// Runs on authenticated bytes after that, so every other refusal names a
-/// writer bug. The entries go into `BTreeMap`s, so last-wins resolves
-/// duplicate keys and duplicate tags, and the map rebuilds canonical order
-/// on the next rewrite, whatever order the section came in. Key 0 and the
-/// zero-length custom key are refused: the registry defines both invalid.
+/// writer bug. Duplicate keys within one account's entries resolve
+/// last-wins, and the map rebuilds canonical order on the next rewrite,
+/// whatever order the section came in; a tag named twice is the same
+/// structural ambiguity as a repeated record tag and refuses the whole
+/// file. Key 0 and the zero-length custom key are refused: the registry
+/// defines both invalid.
 fn parse_meta(c: &mut Cursor<'_>) -> Result<Meta> {
     let mut meta = Meta::new();
     if c.rest.is_empty() {
@@ -1416,6 +1418,14 @@ fn parse_meta(c: &mut Cursor<'_>) -> Result<Meta> {
     let count = u16::from_le_bytes(*c.take::<2>("meta section account count")?);
     for _ in 0..count {
         let tag: Tag = *c.take::<ADDR_TAG_LEN>("meta section tag")?;
+        if meta.contains_key(&tag) {
+            // One tag carries one account's metadata; a repeated tag is
+            // structure no read can honor, in any version.
+            return Err(Error::Malformed {
+                what: "duplicate meta section tag",
+                offset: c.offset,
+            });
+        }
         let entry_count = u16::from_le_bytes(*c.take::<2>("meta section entry count")?);
         let entries = meta.entry(tag).or_default();
         for _ in 0..entry_count {
@@ -3519,8 +3529,9 @@ mod tests {
     }
 
     /// The meta section is parsed exactly: it consumes the body, every
-    /// declared entry is complete, and key 0 is refused. Reached by editing
-    /// the plaintext behind the AEAD, as a key holder would.
+    /// declared entry is complete, key 0 is refused, and a tag named twice
+    /// refuses the file. Reached by editing the plaintext behind the AEAD,
+    /// as a key holder would.
     ///
     /// Not under Miri: the WOTS+ key generations are too slow under the
     /// interpreter.
@@ -3598,7 +3609,23 @@ mod tests {
 
         // Control: the untouched image still parses.
         assert!(parse_with_key(&image, test_key()).is_ok(), "the good image stopped parsing");
-        println!("  meta refusals: over-long body, cut value, bare count, key 0, over-long value length");
+
+        // A tag named twice: a third frame repeating the first tag, with
+        // the account count bumped to match. One tag carries one account's
+        // metadata; the repeat is the same structural ambiguity as a
+        // repeated record tag and refuses the file, though the section is
+        // otherwise well formed.
+        let dup = reseal(&image, |p| {
+            p[meta_at] = 3;
+            p.extend_from_slice(&IMPORTED_TAG);
+            p.extend_from_slice(&0u16.to_le_bytes());
+        });
+        let err = parse_with_key(&dup, test_key()).err();
+        assert!(
+            matches!(&err, Some(Error::Malformed { what, .. }) if *what == "duplicate meta section tag"),
+            "a repeated meta tag did not refuse as Malformed naming the duplicate: {err:?}"
+        );
+        println!("  meta refusals: over-long body, cut value, bare count, key 0, over-long value length, duplicate tag");
     }
 
     /// Custom entries: the frame's two halves, the canonical order, and the

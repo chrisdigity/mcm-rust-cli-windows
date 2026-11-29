@@ -8145,7 +8145,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert!",
-        57,
+        58,
         "same #[cfg(test)] KAT module: the malformation rows (each prefix \
          truncation and the variant-specific refusals), which format v2 grew by \
          the derived first-key padding, the two imported-record \
@@ -8169,7 +8169,9 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          0b101, 0b110), its 0b001 negative control, its odd-state refusal loop (0b011 and \
          the bits above bit 2), and the two capture pins' archive-state assertions. The \
          locked-archived capture pin added two: the empty-tolerance check and the \
-         archive-bit check on the locked slot.",
+         archive-bit check on the locked slot. The duplicate meta tag added one: \
+         the garbage-refusal test's row refusing a third frame that repeats the first \
+         tag.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
