@@ -5,6 +5,13 @@ use core::fmt;
 
 pub type Result<T> = core::result::Result<T, Error>;
 
+/// An account tag's hex, for the error texts that name one to compare or
+/// act on: hex rather than the payable Base58 form, since these are values
+/// to compare, not destinations.
+fn hex_tag(tag: &crate::addr::Tag) -> String {
+    tag.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// How a Mesh transport failed, without the message.
 ///
 /// The transport's own error can carry hostnames, certificate subjects and
@@ -223,7 +230,7 @@ pub enum Error {
     /// The account keeps being watched, its address displays, and
     /// `set_archived(false)` reverses it.
     AccountArchived {
-        tag: [u8; 20],
+        tag: crate::addr::Tag,
     },
     /// A commit failed part-way, so memory and disk may disagree. Every later
     /// call is refused; drop the handle and reopen from disk. The write is
@@ -563,7 +570,7 @@ impl fmt::Display for Error {
                 "the account 0x{} is locked: {reason}. Its record is preserved exactly as \
                  written, every other account works, and read-only paths and metadata edits \
                  stay open for it; the rollback walk repairs it and lifts the lock",
-                tag.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                hex_tag(tag),
             ),
             Error::UnsupportedVersion { got, supported, first_account } => {
                 // `read_header` produces this variant for an unknown version
@@ -574,23 +581,27 @@ impl fmt::Display for Error {
                 if version_arm && got > supported {
                     write!(
                         f,
-                        "keystore snapshot is format version {got}; this build reads versions 3, 4 \
-                         and {supported} and writes version {supported}. A version this build does \
-                         not read is not damage: a NEWER build of this wallet wrote this store. Open \
-                         it with a build at least that new, and do not rewrite it or re-add its \
-                         accounts elsewhere -- a reservation open in it can be re-signed only from \
-                         it."
+                        "keystore snapshot is format version {got}; this build reads versions {}, \
+                         {} and {supported} and writes version {supported}. A version this build \
+                         does not read is not damage: a NEWER build of this wallet wrote this \
+                         store. Open it with a build at least that new, and do not rewrite it or \
+                         re-add its accounts elsewhere -- a reservation open in it can be \
+                         re-signed only from it.",
+                        crate::keystore::format::V3_VERSION,
+                        crate::keystore::format::V4_VERSION
                     )?;
                 } else if version_arm {
                     write!(
                         f,
                         "keystore snapshot is format version {got}; this build reads version \
-                         {supported} (and reads a version-3 or version-4 store, re-sealing it as \
-                         version {supported} on its first write). A version this \
+                         {supported} (and reads a version-{} or version-{} store, re-sealing it \
+                         as version {supported} on its first write). A version this \
                          build does not read is not damage: an older store is migrated by \
                          re-adding its accounts into a FRESH directory (from the master seed, and \
                          from each imported account's root and first address), never by rewriting \
-                         it in place."
+                         it in place.",
+                        crate::keystore::format::V3_VERSION,
+                        crate::keystore::format::V4_VERSION
                     )?;
                 } else {
                     write!(
@@ -608,7 +619,7 @@ impl fmt::Display for Error {
                 // not a destination.
                 match first_account {
                     Some((tag, kind)) => {
-                        let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+                        let hex = hex_tag(tag);
                         let kind_word = match kind {
                             crate::account::AccountKind::Derived => "derived",
                             crate::account::AccountKind::Imported => "imported",
@@ -738,14 +749,15 @@ impl fmt::Display for Error {
                  advancing again"
             ),
             Error::NothingPending => f.write_str("keystore: nothing is pending for that tag"),
-            Error::AccountArchived { tag } => write!(
-                f,
-                "the account 0x{} is archived: it is set aside and starts no new spend. Its \
-                 address still displays and its balance is still reported; `unarchive 0x{}` \
-                 reverses it",
-                tag.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                tag.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            ),
+            Error::AccountArchived { tag } => {
+                let hex = hex_tag(tag);
+                write!(
+                    f,
+                    "the account 0x{hex} is archived: it is set aside and starts no new spend. \
+                     Its address still displays and its balance is still reported; \
+                     `unarchive 0x{hex}` reverses it"
+                )
+            }
             Error::Poisoned { first } => write!(
                 f,
                 "keystore poisoned by an earlier failure ({first}); memory and disk may \
