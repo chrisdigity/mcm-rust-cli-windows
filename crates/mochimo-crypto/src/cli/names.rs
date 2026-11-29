@@ -84,17 +84,3 @@ pub fn rename<M: Medium>(store: &mut Keystore<M>, tag: &Tag, name: Option<&str>)
         }
     }
 }
-
-/// Why a name argument was refused before the store was opened: it broke the
-/// registry's rules. The typed accessor refuses the same cases; this early
-/// copy exists so a command refuses before it asks for a password or shows a
-/// phrase, the way `create` refuses an occupied directory before either.
-///
-/// # Errors
-///
-/// The display-name refusals, exactly as [`Keystore::set_display_name`]
-/// reports them.
-pub fn check_name(name: &str) -> Result<()> {
-    let _ = crate::keystore::validate_display_name(name.as_bytes())?;
-    Ok(())
-}

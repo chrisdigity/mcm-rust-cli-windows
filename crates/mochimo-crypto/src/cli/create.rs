@@ -297,9 +297,10 @@ pub fn orchestrate<T: Terminal>(
 
     // Refuse a name the registry's rules refuse before anything is asked or
     // shown, for the same reason the occupied check comes first: no phrase
-    // is wasted on a refusal.
+    // is wasted on a refusal. The same validator `add --name` runs, so one
+    // set of rules refuses in both commands.
     if let Some(name) = name {
-        if let Err(e) = crate::cli::names::check_name(name) {
+        if let Err(e) = crate::keystore::validate_display_name(name.as_bytes()) {
             return refused(nothing_was_created(format!(
                 "{e}. Nothing was shown and nothing was created."
             )));

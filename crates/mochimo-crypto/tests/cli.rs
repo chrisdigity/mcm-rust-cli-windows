@@ -1832,7 +1832,7 @@ fn the_listing_rules_cover_an_archived_awaiting_account() {
         let _ = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
         ks.add(Account::derive(&m, 0)).unwrap_or_else(|e| panic!("{e}"));
         ks.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("{e}"));
-        ks.set_archived(&tag1, true).unwrap_or_else(|e| panic!("{e}"));
+        let _durable = ks.set_archived(&tag1, true).unwrap_or_else(|e| panic!("{e}"));
         drop(ks);
         dir
     };
