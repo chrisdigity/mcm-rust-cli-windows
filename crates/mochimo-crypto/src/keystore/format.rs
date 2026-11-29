@@ -36,8 +36,9 @@
 //!        clear; the two u64 are zero when figures == 0; spent_index + 1 ==
 //!        wots_index when a block is occupied. Normal values are 0b000,
 //!        0b001, 0b010, 0b100, 0b101 and 0b110; 0b011 and any bit above
-//!        bit 2 refuse. Byte values 0, 1 and 2 mean what they meant in
-//!        version 4, so older records upgrade byte-identically)
+//!        bit 2 lock their account alone. Byte values 0, 1 and 2 mean what
+//!        they meant in version 4, so older records upgrade
+//!        byte-identically)
 //!   meta section, version 5 only, omitted when empty: a metadata-free
 //!   version-5 body is 45 + 195*count bytes, exactly a version-4 body.
 //!     meta_count u16
@@ -85,15 +86,19 @@
 //!
 //! # Versions
 //!
-//! * **Version 5** is written and read. It adds the meta section and
-//!   nothing else: records, the header and every check of version 4 are
-//!   unchanged, so a version-4 record upgrades byte-identically.
-//! * **Version 4** is read, as written before version 5. It has no meta
-//!   section; its body is exactly `45 + 195*count` bytes. `open` never
-//!   rewrites the file; the next `commit` seals version 5 under the next
-//!   generation, so the nonce is fresh, and `Keystore::upgraded_from`
-//!   reports the upgrade. Older builds then refuse the file as a newer
-//!   version.
+//! * **Version 5** is written and read. It reinterprets the record's state
+//!   byte as a flags byte -- bits 0 and 1 keep the reservation meanings,
+//!   bit 2 is archived -- and adds the meta section, encrypted like the
+//!   records. Byte values 0, 1 and 2 mean what they meant in version 4, so
+//!   a version-4 record upgrades byte-identically. Version 5 also reads
+//!   under the refusal taxonomy: a meaning failure locks its account, and
+//!   decoration without meaning is normalized on the next rewrite.
+//! * **Version 4** is read, as written before version 5, with its shipped
+//!   whole-file strictness and no meta section; its body is exactly
+//!   `45 + 195*count` bytes. `open` never rewrites the file; the next
+//!   `commit` seals version 5 under the next generation, so the nonce is
+//!   fresh, and `Keystore::upgraded_from` reports the upgrade. Older
+//!   builds then refuse the file as a newer version.
 //! * **Version 3** is read, with 178-byte records and reservation figures
 //!   declared absent (`figures: None`); nothing else is reinterpreted. Its
 //!   next commit crosses both versions at once, 3 -> 5, reported the same
@@ -104,7 +109,8 @@
 //!   recovery phrase can supply. Migration is `create --from-phrase` into a
 //!   fresh directory.
 //!
-//! An unknown KDF id is also `UnsupportedVersion`, not `Corrupt`.
+//! An unknown KDF id is also `UnsupportedVersion`, not a decryption
+//! refusal.
 //!
 //! # The meta key registry
 //!
@@ -153,8 +159,20 @@
 //! (`an_older_format_reports_unsupported_version_before_anything_else`).
 //! `count` is bounded before any allocation. Checks after `crypt::open` run
 //! on authenticated bytes and catch writer bugs, keeping the format
-//! canonical. `Corrupt` carries an offset, never a byte (I6). Code outside
-//! `#[cfg(test)]` contains no panicking construct.
+//! canonical. The refusals then follow one taxonomy: a failed tag check is
+//! the one answer `WrongPassword` gives, and it refuses the whole wallet;
+//! authenticated bytes that cannot be parsed structurally are `Malformed`,
+//! which carries an offset and never a byte (I6) and refuses the whole
+//! file; bounds and caps are `Range`; and a per-account meaning failure --
+//! an unknown kind, an undefined flags state, a violated spent-index
+//! relation, a figures byte outside 0 and 1 -- is `UnexpectedState`, which
+//! locks that account alone: no record-changing operation, read-only paths
+//! and metadata writes still work, the record's bytes ride every rewrite
+//! verbatim, and the rollback walk repairs it. Decoration without meaning
+//! (nonzero absent fields, a figures block with no open reservation,
+//! records out of tag order) is tolerated on open, reported, and zeroed or
+//! rebuilt by the next rewrite. Code outside `#[cfg(test)]` contains no
+//! panicking construct.
 //!
 //! The sealed path uses the pure-Rust `argon2` and `chacha20poly1305`
 //! crates, so a plaintext image never passes through C; see `super::crypt`.
@@ -1259,7 +1277,10 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
             }
             let archived = pending_flag & 0b100 != 0;
             let (pending, settled) = if pending_flag & 0b011 == 0 {
-                if spent_index != 0 || digest != [0u8; 32] {
+                if spent_index != 0
+                    || digest != [0u8; 32]
+                    || figures_bytes.is_some_and(|(fl, _, _)| fl != 0)
+                {
                     tolerated.push((tag, "fields are set while no block is occupied (zeroed on the next write)"));
                 }
                 (None, None)
@@ -2811,11 +2832,13 @@ mod tests {
 
         // The tolerance rows: decoration without meaning parses to clean
         // meaning, is reported, and the next rewrite writes the clean image.
-        let tolerance_rows: [Edit; 3] = [
+        let tolerance_rows: [Edit; 4] = [
             // Fields set while no block is occupied.
             &|p: &mut Vec<u8>| p[at(0, SPENT_OFF)] = 7,
             // A figures value under figures == 0.
             &|p: &mut Vec<u8>| p[at(0, RESERVED_BALANCE_OFF)] = 7,
+            // A figures block recorded with no block occupied.
+            &|p: &mut Vec<u8>| p[at(0, FIGURES_FLAG_OFF)] = 1,
             // A derived record's nonzero absent field (record 1 is derived).
             &|p: &mut Vec<u8>| p[at(1, FIRST_OFF)] = 1,
         ];
@@ -2969,7 +2992,7 @@ mod tests {
 
         println!(
             "  locks and tolerance: four meaning failures lock exactly their account and ride \
-             through a rewrite verbatim, an unknown kind locks without an account, three \
+             through a rewrite verbatim, an unknown kind locks without an account, four \
              decorations and out-of-order records are tolerated, reported and normalized by \
              the next rewrite"
         );

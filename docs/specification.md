@@ -10,7 +10,7 @@ This document describes the wallet as it ships. Every numeric claim that a fixtu
 2. [Addresses and tags](#addresses-and-tags)
 3. [Transactions](#transactions)
 4. [Seed derivation and mnemonic](#seed-derivation-and-mnemonic)
-5. [The keystore file (format version 4)](#the-keystore-file-format-version-4)
+5. [The keystore file (format version 5)](#the-keystore-file-format-version-5)
 6. [Reservation, signing and reconciliation](#reservation-signing-and-reconciliation)
 7. [The Mesh API client and the command-line wallet](#the-mesh-api-client-and-the-command-line-wallet)
 8. [Invariants](#invariants)
@@ -842,7 +842,7 @@ The export is the **browser extension's**, not this wallet's. Its `toPhrase` has
 
 The *entropy* round trips; the *seed* does not (group F).
 
-**This wallet has no export, and keeps nothing a phrase could be rebuilt from.** The store holds the 32-byte master seed and the per-account records tabulated in [The keystore file](#the-keystore-file-format-version-4); there is no entropy field in the body header or in a record, and `create` uses the entropy it draws only to make the words, derives the seed from the phrase itself, and passes the entropy on to nothing — it lives in a `ZeroizeOnDrop` value that is overwritten when the command returns. No command in [The command line](#the-command-line) reads a phrase out. `mnemonic::phrase_from_seed_as_entropy` is on the library surface only so that `F-create-not-inverse` can pin that it and `master_seed_from_phrase` are not inverses; its only caller is the harness that replays that vector. **The twenty-four words are the operator's own copy, and the store cannot reproduce them**, which `create` says when it shows them.
+**This wallet has no export, and keeps nothing a phrase could be rebuilt from.** The store holds the 32-byte master seed and the per-account records tabulated in [The keystore file](#the-keystore-file-format-version-5); there is no entropy field in the body header or in a record, and `create` uses the entropy it draws only to make the words, derives the seed from the phrase itself, and passes the entropy on to nothing — it lives in a `ZeroizeOnDrop` value that is overwritten when the command returns. No command in [The command line](#the-command-line) reads a phrase out. `mnemonic::phrase_from_seed_as_entropy` is on the library surface only so that `F-create-not-inverse` can pin that it and `master_seed_from_phrase` are not inverses; its only caller is the harness that replays that vector. **The twenty-four words are the operator's own copy, and the store cannot reproduce them**, which `create` says when it shows them.
 
 ### Pinned values (group F)
 
@@ -915,7 +915,7 @@ The `componentsGenerator` scheme is present but dead on this path: it re-reads s
 
 ---
 
-## The keystore file (format version 4)
+## The keystore file (format version 5)
 
 A keystore is a directory holding three files:
 
@@ -936,17 +936,19 @@ No fixture group covers this file. The fixture corpus pins protocol bytes; the k
 | region | offset | length | encrypted |
 | --- | --- | --- | --- |
 | plaintext header | 0 | 51 | no — and it is the AEAD's additional authenticated data |
-| ciphertext | 51 | `45 + 195 * count` | yes |
-| AEAD tag | `51 + 45 + 195 * count` | 16 | n/a |
+| ciphertext | 51 | `45 + 195 * count` + meta section | yes |
+| AEAD tag | `51 + 45 + 195 * count` + meta section | 16 | n/a |
 
 The AEAD is ChaCha20-Poly1305, which is a stream cipher with a detached tag, so the ciphertext is exactly as long as the plaintext it covers. The tag is Poly1305 over the ciphertext with all 51 header bytes as associated data.
+
+The meta section is a version-5 addition inside the ciphertext, after the last record: it holds the accounts' display names and any application's own data, encrypted and authenticated exactly like the records. It is omitted when empty, so a metadata-free version-5 body is `45 + 195 * count` bytes, exactly a version-4 body, and the body's split from the tag is arithmetic, not recognition. *The meta section* below gives its layout.
 
 ### The plaintext header (51 bytes)
 
 | field | offset | width | value |
 | --- | --- | --- | --- |
 | `magic` | 0 | 8 | ASCII `MCMKSTOR` |
-| `version` | 8 | 2 | u16, `4` for what this build writes |
+| `version` | 8 | 2 | u16, `5` for what this build writes |
 | `kdf_id` | 10 | 1 | u8, `1` = Argon2id version 0x13 |
 | `m_cost_kib` | 11 | 4 | u32, Argon2 memory cost in KiB |
 | `t_cost` | 15 | 4 | u32, Argon2 passes |
@@ -985,7 +987,7 @@ The salt does not change across rewrites of a store, so every generation of one 
 
 A wrong password, a flipped bit anywhere in the ciphertext or tag, a forged salt or nonce, and an in-bounds forged cost parameter all arrive as the same tag mismatch and all leave as `WrongPassword`. Nothing distinguishes them, because an error that did would be a decryption oracle. The consequence is an operator's: a bit-rotted store is reported as a possibly-wrong password.
 
-Two damaged shapes do not reach the tag and are named instead: a file too short to frame — fewer than 16 trailing bytes, or a ciphertext under 45 bytes — is corrupt at the region it ran out in, and an `m_cost` above the ceiling is a range error. A truncation that still frames is a tag mismatch like the rest.
+Two damaged shapes do not reach the tag and are named instead: a file too short to frame — fewer than 16 trailing bytes, or a ciphertext under 45 bytes — is refused as malformed at the region it ran out in, and an `m_cost` above the ceiling is a range error. A truncation that still frames is a tag mismatch like the rest.
 
 The tag is not rollback protection. An older snapshot of the same store copied back verifies under the same password, because the salt is in the header and does not move across rewrites.
 
@@ -1000,7 +1002,7 @@ The decrypted body is a 45-byte body header followed by `count` records.
 | `master_present` | 12 | 1 | 0 or 1 |
 | `master` | 13 | 32 | the master seed; enforced all-zero when `master_present == 0` |
 
-Records begin at body offset 45 (image offset 96), are 195 bytes each, and are sorted by tag strictly ascending with no duplicates.
+Records begin at body offset 45 (image offset 96), are 195 bytes each, and are sorted by tag strictly ascending with no duplicates. A version-5 body then carries the optional meta section, described under [The meta section](#the-meta-section).
 
 ### The record (195 bytes)
 
@@ -1012,7 +1014,7 @@ Records begin at body offset 45 (image offset 96), are 195 bytes each, and are s
 | `first` | 53 | 64 | imported: the first key's public components, `pub_seed[32] ‖ adrs_le_image[32]`. derived and SDK: 64 enforced-zero bytes |
 | `stream` | 117 | 20 | the key-stream identity: the address hash of the rotation-0 public key. Every kind |
 | `wots_index` | 137 | 4 | u32, the next unused key position |
-| `pending` | 141 | 1 | the state byte: 0 none, 1 reserved, 2 settled-and-retained |
+| `flags` | 141 | 1 | bit 0: reservation open; bit 1: settled block retained; bit 2: archived (version 3 and 4 read this byte as a state: 0 none, 1 reserved, 2 settled-and-retained) |
 | `spent_index` | 142 | 4 | u32, the reserved or settled position |
 | `digest` | 146 | 32 | the message that key signed or is reserved to sign |
 | `figures` | 178 | 1 | 0 not recorded, 1 recorded |
@@ -1027,21 +1029,53 @@ The first 178 bytes are format version 3's record, byte for byte and in version 
 
 Nothing in the block is secret. The digest is the message being signed, the position is public state, and the two figures are plan inputs.
 
-### The state byte and the figures flag
+### The flags byte and the figures flag
 
-`pending` has three values and a record is in exactly one state:
+Version 5 reads byte 141 as a flags byte. Bits 0 and 1 carry the reservation states version 4 keyed on the byte's values, and bit 2 is the archive flag; byte values 0, 1 and 2 mean what they meant in version 4, so a version-4 record upgrades byte-identically.
 
 | value | state | meaning |
 | --- | --- | --- |
-| 0 | none | no block; every field from `spent_index` to `blk_to_live` is zero |
-| 1 | reserved | a key is reserved for `digest` at `spent_index` and no further advance is permitted until the spend settles |
-| 2 | settled, retained | the reservation settled; the block is kept until the position moves again |
+| `0b000` | none | no block, not archived; every field from `spent_index` to `blk_to_live` is zero |
+| `0b001` | reserved | a key is reserved for `digest` at `spent_index` and no further advance is permitted until the spend settles |
+| `0b010` | settled, retained | the reservation settled; the block is kept until the position moves again |
+| `0b100` | archived | the account is set aside: hidden from the default listing, still watched by reconciliation, refused for sending, reversible at any time |
+| `0b101` | archived, reserved | an account archived while its spend is in flight: the archive command proceeds regardless, the reconciler settles the in-flight spend through its existing watch, and the send gate refuses new reservations |
+| `0b110` | archived, settled | a retained settled block on an archived account |
 
-A record can never hold an open and a settled block at once: there is one state byte, so the pair has no image, and the encoder refuses to build one.
+`0b011` claims both an open and a settled block, which one byte cannot honor, and any bit above bit 2 is a state this build does not define. Each is a per-account `UnexpectedState`: that account alone is locked, its record's bytes are preserved verbatim, and the rest of the wallet operates normally.
+
+A record can never hold an open and a settled block at once: there is one flags byte, so the pair has no meaning, and the encoder refuses to build one.
+
+Archiving is behavior-gating state, so it lives in the record, welded to the version: any build that parses version 5 knows bit 2, and a pre-version-5 build refuses the file by version word, so no build can carry the flag's bytes while missing its gate. The invariant is "archived accounts start no new reservations", not "archived accounts never use keys": an archived account's in-flight spend still settles, and its address still displays.
 
 `figures == 1` means the two u64 are the reservation's real figures. `figures == 0` means *not recorded*, and both u64 are then zero. A record written by this build with a block occupied records its figures; `figures == 0` on an occupied block is what a reservation migrated from a version-3 store looks like, and it is carried forward on re-seal rather than being filled with an invented value. `figures == 1` with `reserved_balance == 0` is representable and is not refused by the format.
 
 Nothing on the signing path reads the figures. Re-signing a reserved key takes only `spent_index` and `digest` from the record.
+
+### The meta section
+
+A version-5 body carries, after its last record, an optional metadata section. A tag here can name an account the body holds, or one it does not; a tag with no record is orphaned metadata, preserved verbatim and never removed automatically.
+
+| field | width | notes |
+| --- | --- | --- |
+| `meta_count` | 2 | u16, the number of tags carrying metadata |
+| (repeated `meta_count` times, sorted by tag ascending) | | |
+| `tag` | 20 | the account the entries belong to |
+| `entry_count` | 2 | u16 |
+| (repeated `entry_count` times, every standard id ascending, then every custom name byte-ascending) | | |
+| `key` | 2 | u16; the two frames below |
+| `value_len` | 2 | u16 |
+| `value` | `value_len` | the entry's bytes |
+
+The key's value picks the frame. Keys `0x0001..=0xFEFF` are **standard**: ids this repository's registry assigns, touched only through their typed accessors, so their validation cannot be bypassed. A key of `0x0000` is refused. Keys `0xFF00..=0xFFFF` are **custom string keys**: the low byte is the name's length, 1..=255, and the name follows inline as printable ASCII (`0x21..=0x7E`), case-sensitive; the frame's name sits between the key and `value_len`. Key `0xFF00` (a zero-length name) is refused. The custom space needs no coordination with this repository, no documentation PR and no version bump, ever: values are opaque bytes bounded only by the section cap, validation is the owner's problem, and collisions inside the space are the users' coordination problem, by documented convention.
+
+| id | assigned to | value |
+| --- | --- | --- |
+| 1 | display name | strict UTF-8, no NUL, no C0/C1 control byte, no trimming, 1..=128 bytes, empty refused; the cap is this registry's |
+
+An id is claimed by a PR that updates this table and the format module's doc comment together; review is the collision guard. Founding rule: behavior-gating state lives in the record, presentation state lives in meta. Keys never bump the format version; entry frame shapes, record geometry and header changes do.
+
+Every entry self-delimits from its key bytes, so an entry this build does not know (an unassigned standard id from a newer build, any custom name) is preserved verbatim on every rewrite; duplicate keys per account resolve last-wins. A parse followed by a re-seal under a fixed salt and nonce is byte-identical, which is what makes the preservation claim testable. The whole section is capped at 65,536 bytes, checked during parse and encode as a range error; there are no format-level per-key caps, only the registry's.
 
 ### Sizes
 
@@ -1064,66 +1098,88 @@ image_len(count) = 51 + 45 + 195 * count + 16
 | one derived account | 307 |
 | two accounts | 502 |
 
-A version-3 image is `112 + 178 * count`, so an image holding one record is 290 bytes there. `MIN_IMAGE_LEN` is the same 112 for both, because it carries no record term. It is the value the header read reports as the minimum of its length range; it is not a floor the parser enforces, and an image shorter than 112 bytes is refused as corrupt by the framing checks rather than as out of range.
+A version-3 image is `112 + 178 * count`, so an image holding one record is 290 bytes there. `MIN_IMAGE_LEN` is the same 112 for both, because it carries no record term. It is the value the header read reports as the minimum of its length range; it is not a floor the parser enforces, and an image shorter than 112 bytes is refused as malformed by the framing checks rather than as out of range.
 
 An image longer than 12,845,168 bytes is refused as a range error before anything else. The snapshot's length is also checked against that ceiling from its `stat` before the file is read; that earlier check reports the same error name with the same range, 112 to 12,845,168. The ceiling is the records at the account cap plus the meta section's 64 KiB cap, so the gate admits every legal image and refuses nothing smaller.
 
 ### What the parser refuses, in order
 
+The refusal taxonomy: a failed checksum is the only whole-wallet damage answer, and it is `WrongPassword`. Every other refusal concerns bytes a key holder wrote, so it is never called corruption: authenticated bytes that cannot be parsed structurally are `Malformed` and refuse the whole file; bounds and caps are `Range`; and a meaning failure confined to one account is `UnexpectedState`, which locks that account alone. A version-3 and a version-4 image keep their shipped whole-file strictness: the per-account lock and the tolerance below are version-5 behavior.
+
 Header stage, before any key is derived:
 
-1. total length above 12,845,168 — range error naming `keystore image length`.
-2. fewer than 16 bytes for the tag — corrupt at `tag`.
-3. `magic` not `MCMKSTOR` — corrupt at `magic`, offset 0.
-4. `version` not 4 and not 3 — unsupported version, carrying the version read, the version written, and, for a version-1 or version-2 file, that file's first account.
-5. `kdf_id` not 1 — unsupported version, carrying the id read and the id supported, naming no account.
-6. `m_cost_kib`, `t_cost` or `p_cost` above its ceiling, or parameters Argon2 rejects — range error naming the field.
-7. ciphertext shorter than 45 bytes — corrupt at `ciphertext shorter than a body header`, offset 51.
+1. total length above 12,845,168: range error naming `keystore image length`.
+2. fewer than 16 bytes for the tag: malformed at `tag`.
+3. `magic` not `MCMKSTOR`: malformed at `magic`, offset 0.
+4. `version` not 5, 4 or 3: unsupported version, carrying the version read, the version written, and, for a version-1 or version-2 file, that file's first account.
+5. `kdf_id` not 1: unsupported version, carrying the id read and the id supported, naming no account.
+6. `m_cost_kib`, `t_cost` or `p_cost` above its ceiling, or parameters Argon2 rejects: range error naming the field.
+7. ciphertext shorter than 45 bytes: malformed at `ciphertext shorter than a body header`, offset 51.
 
 Decryption stage: the key is derived from the password and the header's salt, and the tag is verified over the ciphertext with the header as AAD. Failure is `WrongPassword` and no record byte is read.
 
-Body stage, over authenticated bytes. Offsets in these refusals are measured from the start of the decrypted body.
+Body stage, over authenticated bytes. Offsets in these refusals are measured from the start of the decrypted body. Whole-file structural refusals, `Malformed`:
 
-1. `master_present == 0` with any non-zero `master` byte — corrupt at `master seed present flag is 0 with non-zero bytes`.
-2. `master_present` not 0 or 1 — corrupt at `master seed present flag is not 0 or 1`.
-3. `count` above 65,536 — range error naming `keystore account count`.
-4. body length not equal to `45 + record_width * count`, where the record width is 195 for a version-4 image and 178 for a version-3 one — corrupt at `image length disagrees with count`.
+1. `master_present == 0` with any non-zero `master` byte: malformed at `master seed present flag is 0 with non-zero bytes`.
+2. `master_present` not 0 or 1: malformed at `master seed present flag is not 0 or 1`.
+3. `count` above 65,536: range error naming `keystore account count`.
+4. body length not equal to `45 + record_width * count` in version 3 and 4, or shorter than that in version 5, where the record width is 195 for versions 4 and 5 and 178 for version 3: malformed at `image length disagrees with count`.
+5. two records carrying one tag: malformed at `records not strictly ascending by tag`. One tag names one account; a repeated tag is structure no read can honor, in any version. A version-5 image whose records merely arrive out of order is tolerated, not refused (below).
 
-Then, per record, in this order:
+Per record, in this order, each a `Malformed` in version 3 and 4 and a per-account `UnexpectedState` in version 5. In version 5 the account alone is locked, its record's bytes are kept verbatim and written back unchanged on every rewrite, and the lock's reason names what the record says that cannot be honored:
 
-5. a tag not strictly greater than the previous record's — corrupt at `records not strictly ascending by tag`. This is what refuses duplicates and unsorted files alike.
-6. `figures` flag 0 with a non-zero `reserved_balance` or `blk_to_live` — corrupt at `figures not zero while figures == 0`.
-7. `figures` flag not 0 or 1 — corrupt at `figures flag`.
-8. `pending == 0` with a non-zero `spent_index`, a non-zero `digest`, or a non-zero `figures` flag — corrupt at `pending fields not zero while pending == 0`.
-9. `pending == 1`, or `pending == 2` in a version-4 record, with `spent_index + 1 != wots_index` — corrupt at `pending index does not precede wots_index by one`. The relation holds in both occupied states.
-10. any other `pending` byte, and `pending == 2` in a version-3 record — corrupt at `pending flag`.
-11. `kind` not 0, 1 or 2 — corrupt at `kind`.
-12. a derived record whose `body` padding is not 28 zero bytes — corrupt at `derived body padding not zero`.
-13. a derived record whose `first` field is not 64 zero bytes — corrupt at `derived first-key field not zero`.
-14. an imported record whose root does not reproduce the stored tag — corrupt at `imported record: the root does not reproduce the stored tag`.
-15. an imported record whose root does not reproduce the stored key-stream identity — corrupt at `imported record: the root does not reproduce the stored key-stream identity`.
+6. `kind` not 0, 1 or 2: the record's kind byte is not one this build reads. There is no account to build, so the lock carries the reason and the bytes and no account; a build that reads the kind repairs it.
+7. an imported record whose root does not reproduce the stored tag.
+8. an imported record whose root does not reproduce the stored key-stream identity.
+9. `figures` flag not 0 or 1.
+10. flags `0b011`: the record claims both an open and a settled block.
+11. any flags bit above bit 2.
+12. a block occupied (flags `0b001` or `0b010`, or state 1 or 2 in versions 3 and 4) with `spent_index + 1 != wots_index`: the spent-index relation. The relation holds in both occupied states.
 
-The figures rules run before the state-byte rules, so a record with no block and a `figures` byte of 2 is refused as a bad figures flag rather than as a dirty state-0 record. Rules 12 to 15 are per kind, so exactly one kind's checks run per record.
+The kind and the account are built first, so a lock on the flags, the relation or the figures still carries the account the record parsed to, and the acknowledged rollback walk repairs such a lock through it.
 
-Finally, any byte left after `count` records — corrupt at `trailing bytes`. The body-length equality already fixes the body's length, so this is a belt rather than a reachable refusal.
+Decoration without meaning is never refused and never locks, in version 5: it is tolerated on open, reported, and normalized on the next rewrite.
 
-Every corrupt refusal carries an offset and never a byte of the file. The parser indexes nothing; every read is a bounded take that fails with the offset it stopped at, so a truncated or malformed image refuses rather than panicking.
+13. a derived record's `body` padding or `first` field not zero: zeroed by the next write.
+14. fields set while no block is occupied (`spent_index`, `digest` or the figures flag non-zero): zeroed by the next write.
+15. `figures` values set while the figures byte says 0: zeroed by the next write.
+16. records out of tag order: rebuilt into tag order by the next write.
 
-The encoder refuses the same two representable inconsistencies on the way out — records not strictly ascending, and an occupied block whose `spent_index + 1` is not `wots_index` — under the same wording the parser uses, plus one refusal that is the encoder's alone: a record carrying both an open and a settled block. It also refuses more than 65,536 records as a range error.
+The version-3 and version-4 arms keep their shipped whole-file refusals for every row above: a derived record's padding or first-key field not zero, a figures flag 0 with values behind it, a figures byte of 2, an undefined state byte, a violated relation, an out-of-order record, an imported root that reproduces nothing; each refuses the whole file as `Malformed`, exactly as version 4 refused it. State 2 in a version-3 image is refused as an unknown state, as shipped.
+
+Meta section, version 5 only: the section must consume the body exactly (malformed at `meta section does not consume the body exactly`); a key of `0x0000` and a zero-length custom name are malformed; a custom name holding a byte outside printable ASCII is malformed; and the section above 65,536 bytes is a range error, checked during parse and encode. Orphaned metadata (a meta tag matching no record) is preserved verbatim, never refused, and never blocks any account.
+
+Finally, any byte left after `count` records in version 3 and 4: malformed at `trailing bytes`. The body-length equality already fixes the body's length, so this is a belt rather than a reachable refusal.
+
+Every structural refusal carries an offset and never a byte of the file. The parser indexes nothing; every read is a bounded take that fails with the offset it stopped at, so a truncated or malformed image refuses rather than panicking.
+
+The encoder refuses the same two representable inconsistencies on the way out (records not strictly ascending, and an occupied block whose `spent_index + 1` is not `wots_index`) under the same wording the parser uses, plus one refusal that is the encoder's alone: a record carrying both an open and a settled block. It also refuses more than 65,536 records as a range error, and a meta section above the 64 KiB cap as one.
 
 ### Canonical encoding
 
 One state has exactly one image. The padding is enforced zero, an absent master is 32 enforced-zero bytes, an unoccupied block is 53 enforced-zero bytes across `spent_index`, `digest`, `figures` and the two u64, tag order is enforced, and the widths are fixed. Given the same state, the same KDF parameters, the same salt and the same nonce seed, the encoder produces byte-identical files.
 
+The meta section has its own canonical form: entries sort by their encoded key bytes, standard ids ascending and then custom names byte-ascending, and an account with no entries takes no frame. The section is omitted whole when empty. A version-5 read tolerates decoration and disorder (the rows under *What the parser refuses*) and every rewrite writes the canonical form, so the tolerance costs nothing and accumulates no junk; the store reports what it tolerated until the write that normalizes it.
+
+Locked records are the one non-canonical thing a rewrite preserves: a locked account's 195 bytes are copied verbatim, because their meaning belongs to a build that can read it, and the acknowledged rollback walk is what replaces them.
+
 ### Version 3 stores
 
 A version-3 snapshot opens. Its plaintext header has the same eight fields at the same offsets, so one key derivation and one AEAD path serve both versions; only the record width differs, 178 instead of 195. A version-3 record ends at the digest, and its reservation's figures are read as *not recorded* rather than as zeros.
 
-`open` never rewrites the snapshot. The handle remembers which version it read; the first commit under that handle — an account added, a position advanced, a spend reserved, a settle recorded, a master adopted, whichever comes first — seals version 4 under the next generation, so that image's nonce is fresh by construction. Until that write the file on disk is untouched and still version 3. After it, the handle reports that it crossed from 3, and the command that made the write says so on its page.
+`open` never rewrites the snapshot. The handle remembers which version it read; the first commit under that handle (an account added, a position advanced, a spend reserved, a settle recorded, a master adopted, a name set, whichever comes first) seals version 5 under the next generation, so that image's nonce is fresh by construction. Until that write the file on disk is untouched and still version 3. After it, the handle reports that it crossed from 3 to 5, and the command that made the write says so on its page.
 
 The crossing is one way: a build older than this one no longer opens the re-sealed file, and the advice it gives is the advice it has for any version it cannot read — re-add the accounts into a fresh directory, which for an open reservation costs that key a second signature. This build, meeting a version word above the one it writes, says instead that a newer build wrote the store, to open it with a build at least that new, and not to rewrite it or re-add its accounts elsewhere.
 
 A version-3 record's state byte has the domain 0 and 1. State 2 in a version-3 image is refused as an unknown state.
+
+### Version 4 stores
+
+A version-4 snapshot opens the way a version-3 one does: the same header fields at the same offsets, one key derivation and one AEAD path, and records 195 bytes wide. A version-4 record ends at the figures block, and its state byte has the domain 0, 1 and 2, exactly what version 5's flags byte decodes those values to, so a version-4 record upgrades byte-identically and its meaning is unchanged.
+
+The version-4 arm keeps the shipped whole-file strictness and never normalizes. Decoration without meaning, an undefined state byte, a violated spent-index relation, a figures byte outside 0 and 1, out-of-order records: each refuses the whole file, as version 4 refused it, now reported as `Malformed` rather than as corruption. The per-account lock and the tolerance are version-5 behavior, and a version-4 store gains neither until its first commit re-seals it as version 5.
+
+The first commit under the handle (an account added, a position advanced, a spend reserved, a settle recorded, a master adopted, a name set, an archive state set, whichever comes first) seals version 5, and the command that made the write says so on its page. A version-4 store holds no meta section, so nothing is lost in the crossing; the new store's meta section starts empty. A version-4 image with a reservation open whose figures were recorded keeps them recorded; the *not recorded* shape is version 3's.
 
 ### Versions 1 and 2
 
@@ -1187,7 +1243,7 @@ The build refuses to compile for any target that is neither Unix nor Windows.
 
 ### The captured images
 
-Five real files are kept and read by the test suite. They are recordings of what this crate's encoders wrote, not oracle data, and they are never re-captured.
+Thirteen real files are kept and read by the test suite. They are recordings of what this crate's encoders wrote, not oracle data, and they are never re-captured. `crates/mochimo-crypto/testdata/README.md` records each capture recipe, its byte decomposition and the tests that read it.
 
 | file | size | parameters | role |
 | --- | --- | --- | --- |
@@ -1196,6 +1252,34 @@ Five real files are kept and read by the test suite. They are recordings of what
 | `keystore_v3_snapshot.bin` | 290 | 65536/3/1 | the version-3 read path, one derived account |
 | `keystore_v3_reserved_snapshot.bin` | 290 | 8/1/1 | a version-3 file with a reservation open: the not-recorded figures arm |
 | `keystore_v4_snapshot.bin` | 307 | 65536/3/1 | the version-4 image this build must reproduce byte for byte |
+| `keystore_v5_snapshot.bin` | 307 | 8/1/1 | a version-5 store with no meta section: the fixture pin's base |
+| `keystore_v5_named_snapshot.bin` | 340 | 8/1/1 | the same store with a display name set: the name entry rides in the meta section |
+| `keystore_v5_custom_keys_snapshot.bin` | 391 | 8/1/1 | the same store with three custom keys: both entry frames and the canonical order |
+| `keystore_v5_archived_snapshot.bin` | 342 | 8/1/1 | the same store archived under a name: flags `0b100` |
+| `keystore_v5_archived_reserved_snapshot.bin` | 307 | 8/1/1 | the same store archived with a reservation open: flags `0b101` |
+| `keystore_v5_locked_snapshot.bin` | 307 | 8/1/1 | the same store with flags `0b011`: a locked account whose bytes ride every rewrite verbatim |
+| `keystore_v5_decoration_snapshot.bin` | 307 | 8/1/1 | the same store with tolerated decoration: reported on open, normalized by the next write |
+| `keystore_v5_orphan_snapshot.bin` | 344 | 8/1/1 | the same store with one orphaned meta frame: preserved verbatim, reported, blocking nothing |
+
+### The library interface for metadata, the archive flag and locked accounts
+
+These are the methods a GUI wallet compiles against. A metadata edit is an ordinary commit: the generation increments by one and the nonce derives from it, exactly as every other write, so crash safety never differs by feature. The meta section never overlaps a record's bytes, so a metadata edit rewrites no record; this is why metadata writes work on a locked account while archiving refuses.
+
+**Display names.** `set_display_name(tag, name)` stores a name; `clear_display_name(tag)` removes it. The rules are the registry's: strict UTF-8, no NUL, no C0/C1 control byte, no trimming, 1..=128 bytes, empty refused. Two accounts may share a name; identity is the tag. Removal is expressed as unset, never as an empty value. Refusals: `NoSuchAccount` for a tag the store does not hold, and the display-name refusals for a name the rules refuse, in both directions: `display_name(tag)` runs the same rules over what is stored, so a value a foreign writer sealed under key 1 is refused there and not served.
+
+**Custom metadata.** `set_meta(tag, key, value)` and `remove_meta(tag, key)` write the custom space only: a `MetaKey::Standard` is refused as `StandardMetaKey`, because standard keys are touchable only through their typed accessors and their validation cannot be bypassed. The name is printable ASCII (`0x21..=0x7E`), 1..=255 bytes, case-sensitive; the value is opaque bytes bounded by the section's 64 KiB cap (`Range` past it); validation is the owner's problem. Last-wins on a repeated name. `meta_value(tag, key)` is the diagnostic reader: any key, standard ids this build does not assign included, returned as stored with no registry validation. All three refuse `NoSuchAccount` for a tag with no record; orphans are a read-and-preserve phenomenon, never something this writer creates.
+
+**Orphans, locks, tolerance.** `orphans()` lists the tags whose metadata outlived their records, in tag order. `locks()` lists the locked tags with each lock's reason. `tolerated()` lists the decoration the last open tolerated, with the tag it rides on, and clears on the first commit, because the rewrite normalizes all of it. Orphaned metadata is never removed automatically and never blocks any account; an operator-initiated removal command is deliberately not built yet.
+
+**The archive flag.** `set_archived(tag, archived)` writes the record's bit 2 and commits; `archived(tag)` reads it. Refusals: `NoSuchAccount`, and `UnexpectedState` on a locked account: archiving writes the record's bytes, and a locked record's bytes are preserved verbatim until the repair. The account view (`view(tag)`) carries the name, the archive state and the record's reservation state in one call.
+
+**The send gate.** `persist_advance` refuses `AccountArchived` on an archived account: a domain refusal outside the corruption taxonomy, naming the tag and the unarchive way out. Reconciliation is unaffected: an archived account keeps being watched, its in-flight spend settles normally, and a reverted settle is surfaced through the notice channel. Address display stays legal.
+
+**Locked accounts.** A locked account refuses every operation that would write its record (`persist_advance`, `persist_advance_to`, `persist_settled`, `set_archived`) with `UnexpectedState` carrying the tag and the lock's reason. Its record's bytes round-trip verbatim through every rewrite and across upgrades and downgrades. Read-only paths keep working: balance detection, address display, status, the account view. Metadata writes are allowed. The acknowledged rollback walk (`persist_rollback_to`) is the designated repair: it rebuilds the record from the account at the chain-confirmed index, clears both blocks and lifts the lock, in one commit. A lock whose kind byte this build does not read cannot be rebuilt by this build and is refused with its reason; its bytes stay verbatim for a build that reads the kind.
+
+**The wallet type.** `Wallet::store_mut()` hands out the mutable keystore, so a library consumer manages metadata through the wallet without disassembling it. The CLI's own commands never take it: they hold a wallet or a mutable store, never both (the containment scan enforces that), and the metadata commands run through the store-only path.
+
+**The notice channel.** One line at the top of `balance` and `status` output names every affected tag once: locked accounts with their reasons, orphaned metadata, tolerated decoration pending normalization, and an archived account whose settle the chain reverted. The library exposes the same facts through the structured accessors above; the notice line is the CLI's rendering of them, asserted against captured output in the CLI tests.
 
 The two published vectors the primitives are replayed against are RFC 9106 §5.3 for Argon2id and RFC 8439 §2.8.2 for ChaCha20-Poly1305, and the RFC texts are carried in the tree so the replayed literals have their provenance on disk.
 
@@ -1212,22 +1296,24 @@ Each account record is 195 bytes. The last 58 bytes are the position and the res
 | offset | width | field | encoding |
 | --- | --- | --- | --- |
 | 137..141 | 4 | `wots_index` — the position the account signs with next | u32 little-endian |
-| 141..142 | 1 | state byte | 0, 1 or 2 |
+| 141..142 | 1 | flags byte | bit 0: reservation open; bit 1: settled block retained; bit 2: archived (version 3 and 4 read the byte as a state, 0, 1 or 2) |
 | 142..146 | 4 | `spent_index` — the reserved position | u32 little-endian |
 | 146..178 | 32 | `digest` — the message the key is reserved for | raw bytes |
 | 178..179 | 1 | figures flag | 0 or 1 |
 | 179..187 | 8 | `reserved_balance` — nanoMochimo | u64 little-endian |
 | 187..195 | 8 | `blk_to_live` | u64 little-endian |
 
-A version-3 record is 178 bytes and ends at the digest. A reservation read out of one has its figures declared absent rather than read as zero; re-encoding it under version 4 writes figures flag 0 with both values zero, so an absent pair is produced both by the version-3 read and by a version-4 record whose flag is 0.
+A version-3 record is 178 bytes and ends at the digest. A reservation read out of one has its figures declared absent rather than read as zero; re-encoding it under this build's version writes figures flag 0 with both values zero, so an absent pair is produced both by the version-3 read and by a record whose flag is 0.
 
 ### The three states
 
-| state byte | name | in memory | what the record holds |
+The reservation block has three states, read from the flags byte's low two bits; the archive bit (bit 2) composes with each of them, and the states below describe the block whichever way bit 2 points.
+
+| flags (bits 1..0) | name | in memory | what the record holds |
 | --- | --- | --- | --- |
-| 0 | nothing reserved | `pending: None`, `settled: None` | `spent_index`, `digest`, figures flag and both figures are all zero |
-| 1 | reserved | `pending: Some(p)`, `settled: None` | the reserved position, the digest it is reserved for, and the figures when recorded |
-| 2 | settled block retained | `pending: None`, `settled: Some(p)` | the same three things, for a reservation that has already settled |
+| `0b00` | nothing reserved | `pending: None`, `settled: None` | `spent_index`, `digest`, figures flag and both figures are all zero |
+| `0b01` | reserved | `pending: Some(p)`, `settled: None` | the reserved position, the digest it is reserved for, and the figures when recorded |
+| `0b10` | settled block retained | `pending: None`, `settled: Some(p)` | the same three things, for a reservation that has already settled |
 
 `Pending` is `{ spent_index: WotsIndex, digest: [u8; 32], figures: Option<Figures> }`. `Figures` is `{ reserved_balance: u64, blk_to_live: u64 }` — the ledger balance the spend plan was built against, and the plan's block-to-live, where 0 means never expires.
 
@@ -1235,18 +1321,19 @@ A version-3 record is 178 bytes and ends at the digest. A reservation read out o
 
 **What that observation does and does not establish.** A change address follows the *position*, not the transaction: the chain standing at the reservation's change key is equally what a different spend from the same reserved key looks like, and this chain holds one ledger entry per tag, so no query separates them. `SpendLanded` is therefore reported as a single observation (see [Settling](#settling) for why one observation is enough to act on).
 
-The parser applies every rule below, the figures rules first and then the state-byte rules. The encoder applies two of them: the relation, under the same refusal text, and its own both-blocks refusal. The rest are unrepresentable in the encoder's input, which builds the block from a sum type rather than from bytes.
+The parser applies every rule below, the figures rules first and then the block rules. The encoder applies two of them: the relation, under the same refusal text, and its own both-blocks refusal. The rest are unrepresentable in the encoder's input, which builds the block from a sum type rather than from bytes. In version 5 a violated rule locks its account alone, as `UnexpectedState`; the rows below say what each rule says. In versions 3 and 4 the same rules refuse the whole file, as they always did, now named `Malformed`.
 
 | rule | refusal text |
 | --- | --- |
 | figures flag 0 requires both figure values zero | `figures not zero while figures == 0` |
 | figures flag is 0 or 1 | `figures flag` |
-| state 0 requires `spent_index`, `digest` and the figures flag all zero | `pending fields not zero while pending == 0` |
-| states 1 and 2 require `spent_index + 1 == wots_index` | `pending index does not precede wots_index by one` |
-| the state byte is 0, 1 or 2; state 2 only in a version-4 record | `pending flag` |
-| a record never holds an open and a settled block together | `both an open and a settled reservation in one record` |
+| no block occupied requires `spent_index`, `digest` and the figures flag all zero | `pending fields not zero while pending == 0` |
+| a block occupied requires `spent_index + 1 == wots_index` | `pending index does not precede wots_index by one` |
+| the flags byte defines no other bit; `0b011` claims both blocks, which one byte cannot honor | the lock's reason names the flags state; the version-3 arm refuses state 2 as `pending flag` |
 
-The last rule is the encoder's alone: no state byte encodes both blocks, so the parser has no counterpart for it.
+In version 5 the first and third rows' violations are decoration without meaning: tolerated on open, reported, and zeroed by the next rewrite. The other rows' violations are meaning failures, and lock the account. In versions 3 and 4 every row's violation refuses the whole file, as shipped.
+
+The encoder refuses the relation under the same text, and one refusal is the encoder's alone: a record never holds an open and a settled block together: `both an open and a settled reservation in one record`. No flags byte encodes both blocks, so the parser has no counterpart for it.
 
 ### Transitions
 
@@ -1257,9 +1344,9 @@ The last rule is the encoder's alone: no state byte encodes both blocks, so the 
 | 0 or 2 | 0 | `Keystore::persist_advance_to(&Tag, WotsIndex)` | `wots_index` becomes the target; both blocks are cleared. Refuses `PendingUnresolved` in state 1, and `Range { what: "wots index for tag", min: stored + 1, max: u32::MAX }` for a target not strictly ahead |
 | 0 or 2 | 0 | `Keystore::persist_rollback_to(&Tag, WotsIndex)` | `wots_index` becomes the target; both blocks are cleared. Refuses `PendingUnresolved` in state 1, and `Range { what: "wots index for tag", min: 0, max: stored - 1 }` for a target not strictly behind |
 
-All four also refuse `NoSuchAccount` for a tag the store does not hold, and `persist_advance` refuses `Range` rather than wrapping when the stored position is already at the ceiling.
+All four also refuse `NoSuchAccount` for a tag the store does not hold, and `persist_advance` refuses `Range` rather than wrapping when the stored position is already at the ceiling. `persist_advance` refuses `AccountArchived` on an archived account: the send gate. All four refuse `UnexpectedState` on a locked account, whose record's bytes are preserved verbatim; the exception is `persist_rollback_to` on a locked account whose kind this build reads is the designated repair: it rebuilds the record at the target, clears both blocks and lifts the lock.
 
-Every transition is one whole-snapshot rewrite through the four-step commit described in [The keystore file](#the-keystore-file-format-version-4). In-memory state is applied only after those four steps return `Ok`, and a failure at any of them poisons the handle: every later call that reads or writes store state returns `Error::Poisoned`.
+Every transition is one whole-snapshot rewrite through the four-step commit described in [The keystore file](#the-keystore-file-format-version-5). In-memory state is applied only after those four steps return `Ok`, and a failure at any of them poisons the handle: every later call that reads or writes store state returns `Error::Poisoned`.
 
 `persist_advance` and `persist_advance_to` return an `AdvanceReceipt`. `persist_rollback_to` returns the position now stored. `persist_settled` returns `()`. Slots the write does not name keep both of their own blocks.
 
@@ -1660,17 +1747,20 @@ Nothing local recovers it. Querying `/account/balance` at the full 40-byte addre
 
 Arguments are parsed by hand. Flags take their value as a separate token — `--flag value`; `--flag=value` is not accepted. `help` as the command, or `-h`/`--help` before it, prints the help and exits 0; after the command any of the three is an unexpected token and a usage error like every other. `--dir` is always required. Any unrecognised `--flag` before the verb, any unrecognised or surplus token in a command's tail, and any flag given twice, global or tail, is a usage error rather than a silently ignored argument.
 
-`--node` is required for exactly the commands that ask a node anything. `create`, `add` and `address` run without one.
+`--node` is required for exactly the commands that ask a node anything. `create`, `add`, `address`, `rename`, `archive` and `unarchive` run without one.
 
 A plaintext `--node` that is not on the loopback interface is refused at parse time, exit 1, unless `--allow-plaintext-node` is also given. `https://` is accepted with no flag, and so is `http://` to any address in `127.0.0.0/8`, to `::1`, or to the literal name `localhost`. The name `localhost` resolves through the host's own configuration, so its exemption is weaker than the two literals'; it is exempt because it is the usual spelling of a local node. The refusal names what the link decides: the balance a spend is laid out against, the ledger address reconciliation compares against, the chain tip a block-to-live is judged against, and the key position that says whether a key has signed. A rewritten balance does not move funds, because the node checks `send + change + fee` against the ledger; a rewritten reconciliation report is what `reconcile --advance-to` acts on. The gate is in the command line and not in the transport, which a library caller drives directly. A `--node` URL the program cannot use is validated and refused **before any password prompt and before any store or directory is touched**, for every command alike, including those that never dial and those that open no store.
 
 | verb | argv | node | reads | writes | prints |
 | --- | --- | --- | --- | --- | --- |
-| `create` | `create [--from-phrase]` | no | nothing | the store directory, snapshot and lock | the destination, and the 24-word phrase once on the terminal |
-| `add` | `add [--account <N>]` | no | store records (the highest stored derived account index) | one `add` and its commit, only when the store does not already hold the tag | the account index it derived, the destination on its own indented line, the 40-byte position-0 address as 80 hex, and that the account is awaiting balance: listed by `balance`, refused for acting, made ordinary by the chain's first answer |
+| `create` | `create [--from-phrase] [--name <name>]` | no | nothing | the store directory, snapshot and lock | the destination, and the 24-word phrase once on the terminal; with `--name`, account 0 is stored with that display name |
+| `add` | `add [--account <N>] [--name <name>]` | no | store records (the highest stored derived account index) | one `add` and its commit, only when the store does not already hold the tag | the account index it derived, the destination on its own indented line, the 40-byte position-0 address as 80 hex, that the account is awaiting balance: listed by `balance`, refused for acting, made ordinary by the chain's first answer; with `--name`, the display name the account is stored with |
+| `rename` | `rename <tag> <name>` or `rename --clear <tag>` | no | store records | one metadata commit | the destination with the name stored, or with `--clear` that the name is removed and the account is identified by its tag alone; the name is shown on every page that lists accounts and never addresses one. A name the display-name rules refuse (empty, over 128 bytes, a control byte, not UTF-8) is refused with those rules, and a tag the store does not hold is refused as no such account |
 | `address` | `address [<tag> \| --account <N>]` | no | store records; with a tag, derives one address; with `--account N`, derives account N from the master and stores nothing | — | with a tag: the destination on line 1, then the 40-byte ledger address as 80 hex and the position. With none: a count header, then one line per account — destination, position, `derived`/`imported`. With `--account N`: the destination on line 1, the position-0 ledger address, and that the account is not stored and `restore --account N` adds it once funded |
-| `balance` | `balance` | yes | store + chain (one `/call` per account, plus one `/network/status` per account whose open reservation records a non-zero block-to-live) | — | per account: destination, balance right-aligned in a 20-wide column, position, state; reservation figures indented under an outstanding spend |
-| `status` | `status <tag> [--scan-to <M>]` | yes | store + chain | nothing, ever | destination, balance, position, state; plus the ledger address when in sync, or the reservation figures, or the awaiting page -- destination, the position-0 address and the awaiting note, when the fresh answer is "account not found" and the record's shape makes the account a candidate -- or a full divergence report |
+| `archive` | `archive <tag>` | no | store records | one commit writing the record's bit 2 | the destination with that the account is set aside and starts no new spend, and that `unarchive` reverses it. An already-archived account commits the same state again, as any idempotent write. A locked account refuses with the lock's reason; a tag the store does not hold is refused as no such account |
+| `unarchive` | `unarchive <tag>` | no | store records | one commit clearing the record's bit 2 | the destination with that the account is working again. A locked account refuses with the lock's reason; a tag the store does not hold is refused as no such account |
+| `balance` | `balance [--show-archived]` | yes | store + chain (one `/call` per account, plus one `/network/status` per account whose open reservation records a non-zero block-to-live) | — | one notice line at the top when the store holds anything the operator should know (locked accounts with their reasons, orphaned metadata, tolerated decoration, reverted settles on archived accounts), then per account: destination, balance right-aligned in a 20-wide column, position, state; reservation figures indented under an outstanding spend; display names beside the destination. Archived accounts are hidden behind one count line naming `--show-archived`, listed marked `ARCHIVED` with the flag, and an archived account that holds balance force-appears in a marked `ARCHIVED, WITH BALANCE` section either way, so money reappearing cannot be missed |
+| `status` | `status <tag> [--scan-to <M>]` | yes | store + chain | nothing, ever | the same notice line `balance` prints, then destination, balance, position, state; plus the ledger address when in sync, or the reservation figures, or the awaiting page -- destination, the position-0 address and the awaiting note, when the fresh answer is "account not found" and the record's shape makes the account a candidate -- or a full divergence report. A locked account's status still runs: the page reads the record's position and the chain's answer, with the lock named in the notice line |
 | `send` | `send <tag> <to> <amount> [<to> <amount> …] [--fee N] [--btl N] [--ref TEXT] [--expect-balance N]`, or `send <tag> --destinations <path> [--fee N] [--btl N] [--expect-balance N]` | yes | store + chain | the reservation commit, before signing | the send total and the destination count, then every destination with its amount and its reference when it has one, then source, fee beside the floor it clears, change, block-to-live; then the full artifact hex; then the submission result |
 | `settle` | `settle <tag>` | yes | store + chain | clears the open reservation when the chain shows the change key | settled with old and new position, or not-settled with the reservation's diagnosis, or nothing-pending |
 | `resign` | `resign <tag> <to> <amount> [<to> <amount> …] [--fee N] [--btl N] [--ref TEXT]`, or `resign <tag> --destinations <path> [--fee N] [--btl N]` | yes | store + chain | nothing | the destination count and every destination, the block-to-live, the reproduced artifact, then the submission result |
@@ -1716,7 +1806,7 @@ Where the program is *answering* the question "where do funds go", it prints Bas
 | 0 | Ok | the command did what it says |
 | 1 | Usage | argv did not parse, including a missing `--node` on a command that needs one |
 | 2 | StartupRefused | nothing ran: an unusable `--node`, no terminal, no entropy source, the store would not open, or every account in it is unexplained — none reconciled and none is awaiting balance. A divergence on its own is not this code: the account is refused with 3 and its siblings run, and awaiting accounts never reach it |
-| 3 | Refused | the command was refused — every refusal from the verbs that open no wallet at all (`create`, `add`, `address`, `discover`, `status`, `reconcile`, `restore`, `submit`, and the five read-only verbs `transaction`, `recent-transactions`, `block`, `blocks`, `mempool`), and every refusal from a command that did open one: an operation on an account the partition could not explain or that is awaiting balance, a digest mismatch on `resign`, a `resign` whose reservation the chain has already moved past, and a socket write that failed |
+| 3 | Refused | the command was refused — every refusal from the verbs that open no wallet at all (`create`, `add`, `address`, `rename`, `archive`, `unarchive`, `discover`, `status`, `reconcile`, `restore`, `submit`, and the five read-only verbs `transaction`, `recent-transactions`, `block`, `blocks`, `mempool`), and every refusal from a command that did open one: an operation on an account the partition could not explain or that is awaiting balance, a digest mismatch on `resign`, a `resign` whose reservation the chain has already moved past, and a socket write that failed |
 
 The four codes are 0, 1, 2, 3 and no refusal is 0. The report goes to **stdout on code 0 and to stderr on every non-zero code**, routed by the code alone. This matters on one path: when `send` reserves a key, signs, and the socket write then fails, the exit code is 3 and the whole page — the retry artifact included — is on stderr, with stdout empty. A `send` whose write is refused leaves the reservation open and says on the page that the artifact printed is the only copy; a `resign` whose write is refused says the store is unchanged, that whether the bytes reached a node is not knowable there, and that `settle` answers it once the chain has moved.
 
@@ -1739,7 +1829,7 @@ A password shorter than **12 characters** (Unicode scalar values, not bytes) is 
 
 ### The lock
 
-A store directory holds `accounts.mks` (the snapshot, written through a temporary file beside it) and `keystore.lock`, whose semantics are in [The keystore file](#the-keystore-file-format-version-4). A second process attempting to open the same store while another holds it is refused with a message naming the lock.
+A store directory holds `accounts.mks` (the snapshot, written through a temporary file beside it) and `keystore.lock`, whose semantics are in [The keystore file](#the-keystore-file-format-version-5). A second process attempting to open the same store while another holds it is refused with a message naming the lock.
 
 ---
 
@@ -1816,7 +1906,7 @@ A restored wallet that assumes position zero re-signs with every key the origina
 
 Secrets are held in one type, a fixed-width byte array wrapped in a zeroizing container, so the bytes are overwritten on drop. It has no `Display`, no `AsRef<[u8]>` and no derived `Debug`; its hand-written `Debug` renders `Secret<N>(<redacted>)`, and reading the bytes is a conspicuously named method so it shows up in review. Comparison is absent by design — a derived comparison over key material is variable-time and short-circuits on the first differing byte — and the crate's comparison of key material goes through a crate-private constant-time equality. The store's corruption errors carry an offset and never a byte.
 
-At rest, the store's record body and body header — which together carry every imported root and the master seed — are sealed as described in [The keystore file](#the-keystore-file-format-version-4). What that transfers is stated rather than implied: a stolen store yields nothing without the password and everything with it, so password strength is inside the threat model, and the wallet refuses a password shorter than 12 characters rather than warning about it.
+At rest, the store's record body and body header — which together carry every imported root and the master seed — are sealed as described in [The keystore file](#the-keystore-file-format-version-5). What that transfers is stated rather than implied: a stolen store yields nothing without the password and everything with it, so password strength is inside the threat model, and the wallet refuses a password shorter than 12 characters rather than warning about it.
 
 **Mechanism.** Four, each covering what the others cannot. A source scan walks every `.rs` file under the crate sources, treats an item as a holder if any field or variant type mentions a secret or zeroizing type *or* mentions a type already found to be a holder — so wrappers are covered transitively — and rejects a derived `Debug` on any of them; it also asserts at least one direct struct holder exists, so it cannot pass over an empty set, and an allow-list row naming no holder is itself a failure. Per type, unit tests pin the exact rendering of each hand-written `Debug`, which is the half no scan can see. A parsed scan of the secret type's own module rejects any derive or any impl of `PartialEq`, `Eq`, `PartialOrd` or `Ord`, matching the item forms that grant comparison rather than searching for the trait names, so the constant-time trait is not caught by it; two compile-fail cases with pinned compiler output hold the same rule at the compiler, and the scan requires both the cases and the run that compiles them. A drop-witness test reads back the memory a secret occupied after it is dropped, at two widths, which is the only way to observe zeroization surviving optimisation. A separate test asserts the sealed image never contains the imported root.
 
