@@ -476,7 +476,7 @@ pub(crate) fn body_len_at(version: u16, count: usize) -> Option<usize> {
 ///
 /// # Errors
 ///
-/// `Range` when there are more than [`MAX_ACCOUNTS`] records; `Corrupt` when
+/// `Range` when there are more than [`MAX_ACCOUNTS`] records; `Malformed` when
 /// records are out of order, a record holds both an open and a settled
 /// reservation, or a reservation's `spent_index + 1 != wots_index`; `Range`
 /// for a meta key of 0 or a value that does not fit its `u16` length; and
@@ -772,7 +772,7 @@ pub(crate) fn encode(
 }
 
 /// The closed formula and the bytes written must agree; a disagreement is a
-/// bug in this file, reported as `Corrupt` rather than trusted.
+/// bug in this file, reported as `Malformed` rather than trusted.
 fn debug_len_matches(written: usize, expected: usize) -> Result<()> {
     if written == expected {
         Ok(())
@@ -845,7 +845,7 @@ pub(crate) struct Framed<'a> {
 /// version word, whose bytes at 22..42 are KDF parameters, salt and nonce,
 /// from being reported as an account. The widths are literals so the old
 /// geometry never follows the live constants. A short read is `None`, never
-/// `Corrupt`: the version is already the answer.
+/// `Malformed`: the version is already the answer.
 ///
 /// Exercised against `testdata/keystore_v1_snapshot.bin` and
 /// `testdata/keystore_v2_snapshot.bin`.
@@ -896,7 +896,7 @@ pub(crate) struct Header {
 ///
 /// # Errors
 ///
-/// `Range` for an image longer than [`MAX_IMAGE_LEN`]; `Corrupt` for a bad
+/// `Range` for an image longer than [`MAX_IMAGE_LEN`]; `Malformed` for a bad
 /// magic or a short image; `UnsupportedVersion` for any other version
 /// (older or newer) or an unknown KDF id; and the KDF parameter check's
 /// error for out-of-range costs.
@@ -980,7 +980,7 @@ pub(crate) fn read_header(image: &[u8]) -> Result<Framed<'_>> {
 ///
 /// Any [`read_header`] error; `WrongPassword` (from `crypt::open`) when the
 /// tag does not verify; `Range` when `count` exceeds [`MAX_ACCOUNTS`]; and
-/// `Corrupt`, with an offset, for any non-canonical field or a record that
+/// `Malformed`, with an offset, for any non-canonical field or a record that
 /// does not reproduce its stored identity.
 pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result<Parsed> {
     let f = read_header(image)?;
@@ -2572,7 +2572,7 @@ mod tests {
     ///   any record byte is read, always as [`Error::WrongPassword`], so the
     ///   error is not a decryption oracle (see `crypt::open`).
     /// * A change a key holder could have made (the plaintext edited and
-    ///   re-sealed) reaches the canonicality checks and gets the `Corrupt`
+    ///   re-sealed) reaches the canonicality checks and gets the `Malformed`
     ///   variant naming the field.
     #[test]
     fn parser_refuses_each_malformation_with_the_right_variant() {
@@ -3116,7 +3116,7 @@ mod tests {
     /// * `figures: None` round-trips as `None`, not as recorded zeros.
     /// * A settled block round-trips as settled, with no open reservation.
     /// * Four inconsistent relations, including one whose `+ 1` overflows,
-    ///   are refused in each state before sealing, as `Corrupt` with the
+    ///   are refused in each state before sealing, as `Malformed` with the
     ///   parser's `what`.
     ///
     /// Not under Miri: the WOTS+ key generations and parses are too slow
@@ -3316,8 +3316,8 @@ mod tests {
     }
 
     /// The record's flags byte at the byte seam: bit 2 is the archive flag,
-    /// it composes with the two block bits, and the odd states refuse the
-    /// file, shipped-style (ticket 04 refines them into per-account locks).
+    /// it composes with the two block bits, and the odd states lock their
+    /// account alone.
     ///
     /// * An archived record encodes as 0b100 with no block, 0b101 with an
     ///   open reservation, 0b110 with a retained settled block, and parses
@@ -3325,8 +3325,9 @@ mod tests {
     /// * Values 0, 1 and 2 decode exactly as version 4 decoded them, which
     ///   is why a v4 record upgrades byte-identically; the crossing's own
     ///   proof lives in `tests/keystore.rs`.
-    /// * 0b011 and any bit above bit 2 refuse the file as `Corrupt`, the
-    ///   shipped refusal this version still uses for an odd state.
+    /// * 0b011 and any bit above bit 2 lock their account alone as
+    ///   `UnexpectedState`: the file opens, the record's bytes are preserved
+    ///   verbatim, and the lock's reason names the flags byte.
     /// * Setting the archive bit changes exactly one byte of the image: the
     ///   record's other fields carry no opinion about it.
     ///
@@ -3413,7 +3414,7 @@ mod tests {
         assert_eq!(diffs, vec![at], "the archive bit changed bytes other than the flags byte: {diffs:?}");
         println!(
             "  flags byte: 0b100, 0b101 and 0b110 carry the archive bit beside both block bits; \
-             0b011 and bits above bit 2 refuse the file; setting bit 2 changes one byte"
+             0b011 and bits above bit 2 lock the account; setting bit 2 changes one byte"
         );
     }
 

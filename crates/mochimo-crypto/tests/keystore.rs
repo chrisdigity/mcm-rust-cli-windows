@@ -1233,7 +1233,7 @@ fn corrupt_snapshots_are_refused_by_exact_variant_and_never_panic() {
     );
     assert_eq!(u16::from_le_bytes([good[8], good[9]]), VERSION);
 
-    // A flipped byte is `WrongPassword`, not `Corrupt`: the AEAD refuses it
+    // A flipped byte is `WrongPassword`, not `Malformed`: the AEAD refuses it
     // before any record is read and deliberately does not distinguish damage
     // from a wrong password.
     let mut flipped = good.clone();
