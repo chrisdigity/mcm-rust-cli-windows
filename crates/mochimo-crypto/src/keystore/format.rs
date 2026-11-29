@@ -35,8 +35,9 @@
 //!       (every field after wots_index is zero when bits 0 and 1 are both
 //!        clear; the two u64 are zero when figures == 0; spent_index + 1 ==
 //!        wots_index when a block is occupied. Normal values are 0b000,
-//!        0b001, 0b010, 0b100, 0b101 and 0b110; 0b011 and any bit above
-//!        bit 2 lock their account alone. Byte values 0, 1 and 2 mean what
+//!        0b001, 0b010, 0b100, 0b101 and 0b110; 0b011 and 0b111 claim both
+//!        blocks, and any bit above bit 2 is undefined -- each locks its
+//!        account alone. Byte values 0, 1 and 2 mean what
 //!        they meant in version 4, so older records upgrade
 //!        byte-identically)
 //!   meta section, version 5 only, omitted when empty: a metadata-free
@@ -1105,8 +1106,9 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
         };
 
         // The refusal taxonomy, per version. Version 5: a per-account
-        // meaning failure (an unknown kind, flags 0b011 or a bit above
-        // bit 2, a violated spent-index relation, a figures byte outside
+        // meaning failure (an unknown kind, flags claiming both blocks
+        // (0b011, 0b111) or a bit above bit 2, a violated spent-index
+        // relation, a figures byte outside
         // 0 and 1) locks that account alone; its bytes are kept verbatim in
         // the slot and written back unchanged on every rewrite. Decoration
         // without meaning (nonzero absent fields, a figures block present
@@ -1271,7 +1273,7 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
                 slots.insert(tag, slot);
                 continue;
             }
-            if pending_flag == 0b011 {
+            if pending_flag & 0b011 == 0b011 {
                 let slot = lock_slot("the record claims both an open and a settled block", Some(account));
                 slots.insert(tag, slot);
                 continue;
@@ -2714,9 +2716,10 @@ mod tests {
 
     /// The version-5 read arm's two ledgers, at the byte seam.
     ///
-    /// * A meaning failure locks exactly its account: flags 0b011, a bit
-    ///   above bit 2, a violated spent-index relation and a figures byte
-    ///   outside 0 and 1 each leave the other account live, the account's
+    /// * A meaning failure locks exactly its account: flags claiming both
+    ///   blocks (0b011, 0b111), a bit above bit 2, a violated spent-index
+    ///   relation and a figures byte outside 0 and 1 each leave the other
+    ///   account live, the account's
     ///   record in the slot verbatim, and a reason in the lock. A parse
     ///   followed by a re-encode under the same fixed salt and nonce is
     ///   byte-identical: the locked record rides through the rewrite
@@ -3326,9 +3329,10 @@ mod tests {
     /// * Values 0, 1 and 2 decode exactly as version 4 decoded them, which
     ///   is why a v4 record upgrades byte-identically; the crossing's own
     ///   proof lives in `tests/keystore.rs`.
-    /// * 0b011 and any bit above bit 2 lock their account alone as
-    ///   `UnexpectedState`: the file opens, the record's bytes are preserved
-    ///   verbatim, and the lock's reason names the flags byte.
+    /// * 0b011 and 0b111 claim both blocks, and any bit above bit 2 is a
+    ///   state this build does not define: each locks its account alone as
+    ///   `UnexpectedState` -- the file opens, the record's bytes are
+    ///   preserved verbatim, and the lock's reason names the flags byte.
     /// * Setting the archive bit changes exactly one byte of the image: the
     ///   record's other fields carry no opinion about it.
     ///
@@ -3387,12 +3391,12 @@ mod tests {
         assert_eq!((slot.pending, slot.settled), (Some(block), None), "0b001 did not decode as version 4 does");
 
         // The odd states are locks now (the taxonomy: a meaning failure
-        // locks its account, ticket 04): 0b011 claims both blocks, and any
-        // bit above bit 2 is a state this build does not define. Each opens
-        // with the account locked, its bytes verbatim.
+        // locks its account, ticket 04): 0b011 and 0b111 claim both blocks,
+        // and any bit above bit 2 is a state this build does not define.
+        // Each opens with the account locked, its bytes verbatim.
         let good = seal_at_with(&record(false, None, None), &Meta::new(), 3);
         let at = BODY_HEADER_LEN + PENDING_FLAG_OFF;
-        for flags in [0b011u8, 0b1000, 0b1001, 0b1111] {
+        for flags in [0b011u8, 0b111, 0b1000, 0b1001, 0b1111] {
             let odd = reseal(&good, |p| p[at] = flags);
             let parsed = parse_with_key(&odd, test_key())
                 .unwrap_or_else(|e| panic!("flags {flags:#05b} refused the file: {e}"));
@@ -3415,7 +3419,7 @@ mod tests {
         assert_eq!(diffs, vec![at], "the archive bit changed bytes other than the flags byte: {diffs:?}");
         println!(
             "  flags byte: 0b100, 0b101 and 0b110 carry the archive bit beside both block bits; \
-             0b011 and bits above bit 2 lock the account; setting bit 2 changes one byte"
+             0b011 and 0b111 and bits above bit 2 lock the account; setting bit 2 changes one byte"
         );
     }
 

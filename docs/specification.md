@@ -1042,7 +1042,7 @@ Version 5 reads byte 141 as a flags byte. Bits 0 and 1 carry the reservation sta
 | `0b101` | archived, reserved | an account archived while its spend is in flight: the archive command proceeds regardless, the reconciler settles the in-flight spend through its existing watch, and the send gate refuses new reservations |
 | `0b110` | archived, settled | a retained settled block on an archived account |
 
-`0b011` claims both an open and a settled block, which one byte cannot honor, and any bit above bit 2 is a state this build does not define. Each is a per-account `UnexpectedState`: that account alone is locked, its record's bytes are preserved verbatim, and the rest of the wallet operates normally.
+A flags byte with bits 0 and 1 both set (`0b011`, `0b111`) claims both an open and a settled block, which one byte cannot honor, and any bit above bit 2 is a state this build does not define. Each is a per-account `UnexpectedState`: that account alone is locked, its record's bytes are preserved verbatim, and the rest of the wallet operates normally.
 
 A record can never hold an open and a settled block at once: there is one flags byte, so the pair has no meaning, and the encoder refuses to build one.
 
@@ -1132,7 +1132,7 @@ Per record, in this order, each a `Malformed` in version 3 and 4 and a per-accou
 7. an imported record whose root does not reproduce the stored tag.
 8. an imported record whose root does not reproduce the stored key-stream identity.
 9. `figures` flag not 0 or 1.
-10. flags `0b011`: the record claims both an open and a settled block.
+10. flags with bits 0 and 1 both set (`0b011`, `0b111`): the record claims both an open and a settled block.
 11. any flags bit above bit 2.
 12. a block occupied (flags `0b001` or `0b010`, or state 1 or 2 in versions 3 and 4) with `spent_index + 1 != wots_index`: the spent-index relation. The relation holds in both occupied states.
 
