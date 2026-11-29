@@ -682,19 +682,15 @@ fn cmd_balance<M: Medium, T: Transport>(w: &Wallet<M, T>, show_archived: bool) -
     // The display names, read once for the whole page: the reconciled rows
     // and the awaiting rows both show theirs.
     let mut by_tag = std::collections::BTreeMap::new();
-    for (tag, _) in w.accounts() {
-        match w.store().display_name(tag) {
+    let named = w
+        .accounts()
+        .iter()
+        .map(|(tag, _)| *tag)
+        .chain(w.awaiting_balance().iter().map(|a| a.tag));
+    for tag in named {
+        match w.store().display_name(&tag) {
             Ok(Some(name)) => {
-                by_tag.insert(*tag, name);
-            }
-            Ok(None) => {}
-            Err(e) => return Outcome::Failed(e),
-        }
-    }
-    for a in w.awaiting_balance() {
-        match w.store().display_name(&a.tag) {
-            Ok(Some(name)) => {
-                by_tag.insert(a.tag, name);
+                by_tag.insert(tag, name);
             }
             Ok(None) => {}
             Err(e) => return Outcome::Failed(e),
@@ -716,30 +712,17 @@ fn cmd_balance<M: Medium, T: Transport>(w: &Wallet<M, T>, show_archived: bool) -
     // The notice line's facts: locked accounts with reasons, tolerated
     // decoration, and archived accounts whose settle the chain reverted.
     let mut notices: Vec<StoreNotice> = Vec::new();
-    match w.store().locks() {
-        Ok(locks) => {
-            for (tag, reason) in locks {
-                notices.push(StoreNotice::Locked { tag, reason });
-            }
-        }
-        Err(e) => return Outcome::Failed(e),
-    }
-    match w.store().tolerated() {
-        Ok(tolerated) => {
-            for (tag, what) in tolerated {
-                notices.push(StoreNotice::Tolerated { tag, what });
-            }
-        }
-        Err(e) => return Outcome::Failed(e),
-    }
-    match w.store().orphans() {
-        Ok(orphans) => {
-            for tag in orphans {
-                notices.push(StoreNotice::Orphan { tag });
-            }
-        }
-        Err(e) => return Outcome::Failed(e),
-    }
+    let (locked, tolerated, orphans) = match (
+        notices_from(w.store().locks(), |(tag, reason)| StoreNotice::Locked { tag, reason }),
+        notices_from(w.store().tolerated(), |(tag, what)| StoreNotice::Tolerated { tag, what }),
+        notices_from(w.store().orphans(), |tag| StoreNotice::Orphan { tag }),
+    ) {
+        (Ok(locked), Ok(tolerated), Ok(orphans)) => (locked, tolerated, orphans),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Outcome::Failed(e),
+    };
+    notices.extend(locked);
+    notices.extend(tolerated);
+    notices.extend(orphans);
     for d in w.diverged() {
         let reverted = matches!(d, Divergence::IndexMismatch { reverted_settle: Some(_), .. });
         if reverted && w.store().archived(&d.tag()) == Ok(true) {
@@ -753,6 +736,16 @@ fn cmd_balance<M: Medium, T: Transport>(w: &Wallet<M, T>, show_archived: bool) -
         show_archived,
         names: names::Names::from_map(by_tag),
     }
+}
+
+/// The facts one structured accessor returned, as notices: a store refusal
+/// comes back as the error the page fails with. The one shape every
+/// store-wide accessor feeds the notice line with.
+fn notices_from<T>(
+    read: Result<Vec<T>>,
+    notice: impl FnMut(T) -> StoreNotice,
+) -> Result<Vec<StoreNotice>> {
+    read.map(|items| items.into_iter().map(notice).collect())
 }
 
 /// `archive <tag>` / `unarchive <tag>`: set the account's archive state,
@@ -980,30 +973,17 @@ fn cmd_status<M: Medium, T: Transport>(
     // The store-wide notices ride the OK page: locked accounts with reasons
     // and tolerated decoration, named once at the top.
     let mut notices: Vec<StoreNotice> = Vec::new();
-    match store.locks() {
-        Ok(locks) => {
-            for (t, reason) in locks {
-                notices.push(StoreNotice::Locked { tag: t, reason });
-            }
-        }
-        Err(e) => return Outcome::Failed(e),
-    }
-    match store.tolerated() {
-        Ok(tolerated) => {
-            for (t, what) in tolerated {
-                notices.push(StoreNotice::Tolerated { tag: t, what });
-            }
-        }
-        Err(e) => return Outcome::Failed(e),
-    }
-    match store.orphans() {
-        Ok(orphans) => {
-            for t in orphans {
-                notices.push(StoreNotice::Orphan { tag: t });
-            }
-        }
-        Err(e) => return Outcome::Failed(e),
-    }
+    let (locked, tolerated, orphans) = match (
+        notices_from(store.locks(), |(tag, reason)| StoreNotice::Locked { tag, reason }),
+        notices_from(store.tolerated(), |(tag, what)| StoreNotice::Tolerated { tag, what }),
+        notices_from(store.orphans(), |tag| StoreNotice::Orphan { tag }),
+    ) {
+        (Ok(locked), Ok(tolerated), Ok(orphans)) => (locked, tolerated, orphans),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Outcome::Failed(e),
+    };
+    notices.extend(locked);
+    notices.extend(tolerated);
+    notices.extend(orphans);
     match status_outcome(tag, compared) {
         Outcome::Status { tag, status, .. } => Outcome::Status { tag, status, notices },
         other => other,
