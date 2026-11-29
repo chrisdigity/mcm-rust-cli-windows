@@ -1814,6 +1814,49 @@ fn balance_hides_archived_accounts_shows_them_on_the_flag_and_force_appears_thos
 {}", r.text);
 }
 
+/// The listing rules cover an archived awaiting account the same way they
+/// cover an archived reconciled one: an account archived before it is funded
+/// is hidden behind the count line, listed marked by `--show-archived`, and
+/// never sneaks into the default list unmarked.
+#[test]
+fn the_listing_rules_cover_an_archived_awaiting_account() {
+    let m = master();
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&m, 1);
+    let dest1 = mochimo_crypto::addr::tag_to_base58(&tag1).unwrap_or_else(|e| panic!("{e}"));
+
+    // Two accounts: account 0 reconciled, account 1 stored unfunded and
+    // archived while it awaits balance.
+    let dir = {
+        let dir = ScratchDir::new("cli-awaiting-archived");
+        let mut ks = Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
+        let _ = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
+        ks.add(Account::derive(&m, 0)).unwrap_or_else(|e| panic!("{e}"));
+        ks.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("{e}"));
+        ks.set_archived(&tag1, true).unwrap_or_else(|e| panic!("{e}"));
+        drop(ks);
+        dir
+    };
+
+    // Default listing: the archived awaiting account is hidden behind the
+    // count line; the reconciled account lists ordinarily.
+    let ks = reopen("cli awaiting archived hidden", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let absent = Chain::new(&[(TAG, ChainState::At(addr_at(0), 7)), (tag1, ChainState::Absent)]);
+    let r = cli::run(ks, MeshClient::new(absent), &Command::Balance { show_archived: false });
+    assert_eq!(r.code, Code::Ok, "balance refused:\n{}", r.text);
+    assert!(!r.text.contains(&dest1), "the archived awaiting account was listed:\n{}", r.text);
+    assert_says(&r, "1 archived account(s) with no balance are not listed", "the count line");
+    assert!(r.text.contains("AWAITING BALANCE"), "the awaiting note vanished with the row hidden:\n{}", r.text);
+
+    // The flag lists it, marked as both archived and awaiting.
+    let ks = reopen("cli awaiting archived flagged", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let absent = Chain::new(&[(TAG, ChainState::At(addr_at(0), 7)), (tag1, ChainState::Absent)]);
+    let r = cli::run(ks, MeshClient::new(absent), &Command::Balance { show_archived: true });
+    assert_eq!(r.code, Code::Ok, "balance --show-archived refused:\n{}", r.text);
+    assert_says(&r, &dest1, "the flagged listing");
+    assert_says(&r, "ARCHIVED, awaiting balance", "the marked state");
+    assert!(!r.text.contains("are not listed"), "the count line ran beside the full listing:\n{}", r.text);
+}
+
 /// The notice line at the top of a page: a locked account is named with its
 /// reason on `balance` and on `status`, the page's own content still renders
 /// below it, and the account's row is on the listing. The store is the

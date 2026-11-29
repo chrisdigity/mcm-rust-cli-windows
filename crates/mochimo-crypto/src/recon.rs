@@ -1294,7 +1294,8 @@ pub fn restore_sdk_account_index_with<T: Transport>(
 }
 
 /// The address an account stored before it is funded presents at key
-/// position 0, or `None` when the account is not in that shape.
+/// position 0, with the account's archive state, or `None` when the account
+/// is not in that shape.
 ///
 /// The shape is the whole criterion: stored key position 0, no open spend
 /// reservation, no retained settled block. The chain's answer — the
@@ -1302,7 +1303,9 @@ pub fn restore_sdk_account_index_with<T: Transport>(
 /// [`Divergence::TagUnresolved`] — is the other half of the inference. A
 /// store read that fails here keeps the divergence, because an account whose
 /// record cannot be read and whose address cannot be derived is not one to
-/// calm down about.
+/// calm down about. The archive state rides beside the address, read from
+/// the same view, because the listing rules treat an archived awaiting
+/// account like an archived reconciled one.
 ///
 /// The wallet's constructor and the CLI's acknowledged recovery path both
 /// call this, so the awaiting-balance partition is inferred from one
@@ -1311,11 +1314,14 @@ pub(crate) fn awaiting_balance_candidate<M: Medium>(
     store: &Keystore<M>,
     tag: &Tag,
     access: &KeyAccess<'_>,
-) -> Option<Address> {
+) -> Option<(Address, bool)> {
     let view = store.view(tag).ok().flatten()?;
     let at_zero = view.wots_index == WotsIndex::ZERO;
     if at_zero && view.pending.is_none() && view.settled.is_none() {
-        store.address_at(tag, WotsIndex::ZERO, access).ok()
+        store
+            .address_at(tag, WotsIndex::ZERO, access)
+            .ok()
+            .map(|address| (address, view.archived))
     } else {
         None
     }

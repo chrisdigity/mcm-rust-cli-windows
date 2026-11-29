@@ -99,6 +99,11 @@ pub struct AwaitingBalance {
     /// store's own key material. Funds sent here are what the next
     /// reconciliation explains.
     pub address: Address,
+    /// The record's archive state (version 5, bit 2), read with the rest of
+    /// the partition at open. An archived account can be awaiting its first
+    /// funding, and the balance listing hides it the same way it hides an
+    /// archived reconciled account.
+    pub archived: bool,
 }
 
 /// Why the wallet would not start: every account that failed, in tag order.
@@ -397,7 +402,9 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
                         // show.
                         Err(d @ Divergence::TagUnresolved { .. }) => {
                             match recon::awaiting_balance_candidate(&store, &tag, &access) {
-                                Some(address) => awaiting.push(AwaitingBalance { tag, address }),
+                                Some((address, archived)) => {
+                                    awaiting.push(AwaitingBalance { tag, address, archived })
+                                }
                                 None => diverged.push(d),
                             }
                         }

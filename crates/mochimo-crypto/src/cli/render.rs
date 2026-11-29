@@ -47,8 +47,12 @@ fn balance(
     }
     let is_archived = |row: &Row<'_>| match row {
         Row::Reconciled(line) => line.archived,
-        Row::Awaiting(_) => false,
+        Row::Awaiting(a) => a.archived,
     };
+    // An awaiting account holds no balance by definition: the chain's
+    // *account not found* is the other half of the awaiting inference. The
+    // balance clause of the archive rules therefore never fires for one; the
+    // count line and the flag do.
     let holds_balance = |row: &Row<'_>| match row {
         Row::Reconciled(line) => line.status.balance() > 0,
         Row::Awaiting(_) => false,
@@ -86,8 +90,9 @@ fn balance(
                 Row::Reconciled(line) => (&line.tag, names.get(&line.tag)),
             };
             match row {
-                Row::Awaiting(_) => {
-                    if let Err(report) = balance_row(out, tag, 0, 0, "awaiting balance", name) {
+                Row::Awaiting(a) => {
+                    let state = if a.archived { "ARCHIVED, awaiting balance" } else { "awaiting balance" };
+                    if let Err(report) = balance_row(out, tag, 0, 0, state, name) {
                         return Some(report);
                     }
                 }

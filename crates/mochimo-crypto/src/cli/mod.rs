@@ -972,7 +972,7 @@ fn cmd_status<M: Medium, T: Transport>(
     // to calm down about.
     if let Err(Divergence::TagUnresolved { .. }) = &compared {
         if let Ok(access) = crate::recon::access_for(store, tag, master) {
-            if let Some(address) = crate::recon::awaiting_balance_candidate(store, tag, &access) {
+            if let Some((address, _archived)) = crate::recon::awaiting_balance_candidate(store, tag, &access) {
                 return Outcome::StatusAwaiting { tag: *tag, address };
             }
         }
