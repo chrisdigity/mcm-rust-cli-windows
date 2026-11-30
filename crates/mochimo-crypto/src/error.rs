@@ -246,6 +246,15 @@ pub enum Error {
     /// One variant for every cause on purpose: distinguishing them would be a
     /// decryption oracle. It carries no offset or byte.
     WrongPassword,
+    /// A cryptographic primitive refused parameters this build had already
+    /// validated. `what` names the primitive (`"key derivation"`,
+    /// `"keystore encryption"`). It carries no offset: the failure happened
+    /// inside a primitive, not at the byte position a parser stopped at,
+    /// unlike [`Error::Malformed`]. No test reaches this path: it needs a
+    /// primitive to fail under parameters the code proved valid.
+    Crypto {
+        what: &'static str,
+    },
     /// A BIP39 phrase or entropy was refused. `what` names the rule, never a
     /// word or a byte: a phrase is the master seed spelled out.
     Mnemonic {
@@ -775,6 +784,12 @@ impl fmt::Display for Error {
                  into a fresh directory and `restore --account N` for each account, from the \
                  recovery phrase -- a damaged file cannot be repaired here, and nothing in it \
                  can be read without the key"
+            ),
+            Error::Crypto { what } => write!(
+                f,
+                "keystore {what} failed: the cryptographic primitive refused parameters \
+                 this build had already validated. Nothing was written and nothing was \
+                 read past this point"
             ),
             Error::Mnemonic { what } => write!(f, "bip39: {what}"),
             Error::ShippedIndex { got } => write!(

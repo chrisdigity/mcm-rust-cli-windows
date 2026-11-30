@@ -208,7 +208,7 @@ const VERSION: argon2::Version = argon2::Version::V0x13;
 ///
 /// [`Error::Range`] for out-of-range parameters, secret, associated data or
 /// output length; [`Error::Io`] with `OutOfMemory` if the block buffer cannot
-/// be allocated; [`Error::Malformed`] if hashing fails.
+/// be allocated; [`Error::Crypto`] if hashing fails.
 pub(crate) fn argon2id_v13(
     kdf: Kdf,
     secret: &[u8],
@@ -261,9 +261,8 @@ pub(crate) fn argon2id_v13(
     })?;
     hasher
         .hash_password_into_with_memory(password, salt, out, &mut blocks)
-        .map_err(|_| Error::Malformed {
+        .map_err(|_| Error::Crypto {
             what: "key derivation",
-            offset: 0,
         })
 }
 
@@ -314,6 +313,13 @@ pub(crate) fn nonce_for(seed: &[u8; NONCE_SEED_LEN], generation: u64) -> [u8; NO
 }
 
 /// Encrypt `plaintext` in place and return the tag. `aad` is the header.
+///
+/// # Errors
+///
+/// [`Error::Crypto`] if the AEAD refuses its parameters. It cannot be
+/// reached by a bad input: the key, nonce and plaintext are fixed-width
+/// values this module built, so the primitive failing here means a defect,
+/// not a refusal the operator caused.
 pub(crate) fn seal(
     key: &[u8; KEY_LEN],
     nonce: &[u8; NONCE_LEN],
@@ -325,9 +331,8 @@ pub(crate) fn seal(
     let cipher = chacha20poly1305::ChaCha20Poly1305::new(key.into());
     let tag = cipher
         .encrypt_in_place_detached(nonce.into(), aad, plaintext)
-        .map_err(|_| Error::Malformed {
+        .map_err(|_| Error::Crypto {
             what: "keystore encryption",
-            offset: 0,
         })?;
     let mut out = [0u8; TAG_LEN];
     out.copy_from_slice(&tag);

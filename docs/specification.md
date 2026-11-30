@@ -1104,7 +1104,7 @@ An image longer than 12,845,168 bytes is refused as a range error before anythin
 
 ### What the parser refuses, in order
 
-The refusal taxonomy: a failed checksum is the only whole-wallet damage answer, and it is `WrongPassword`. Every other refusal concerns bytes a key holder wrote, so it is never called corruption: authenticated bytes that cannot be parsed structurally are `Malformed` and refuse the whole file; bounds and caps are `Range`; and a meaning failure confined to one account is `UnexpectedState`, which locks that account alone. A version-3 and a version-4 image keep their shipped whole-file strictness: the per-account lock and the tolerance below are version-5 behavior.
+The refusal taxonomy: a failed checksum is the only whole-wallet damage answer, and it is `WrongPassword`. Every other refusal concerns bytes a key holder wrote, so it is never called corruption: authenticated bytes that cannot be parsed structurally are `Malformed` and refuse the whole file; bounds and caps are `Range`; and a meaning failure confined to one account is `UnexpectedState`, which locks that account alone. A version-3 and a version-4 image keep their shipped whole-file strictness: the per-account lock and the tolerance below are version-5 behavior. The two cryptographic primitives carry their own refusal, `Crypto`: a key derivation or an encryption that fails under parameters the code already validated is `Crypto` naming the primitive, with no offset, since a primitive failure has no byte position to report.
 
 Header stage, before any key is derived:
 
