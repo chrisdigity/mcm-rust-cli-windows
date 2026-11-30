@@ -35,19 +35,16 @@ pub enum Command {
         /// Read an existing recovery phrase instead of generating one, so a
         /// wallet can be restored on a new machine.
         from_phrase: bool,
-        /// The display name account 0 is stored with (`--name`).
-        name: Option<String>,
     },
     /// Derive account N from the store's master and store it before it is
     /// funded. Needs no node and no reconciliation: the account is stored as
     /// an ordinary record at key position 0, which the wallet lists as
     /// *awaiting balance* until the chain first answers for it. Without
     /// `--account N`, N is the highest stored derived account index plus one.
+    /// Naming is `rename`'s job alone.
     Add {
         /// The account index to derive; `None` for the default.
         account: Option<u32>,
-        /// The display name the account is stored with (`--name`).
-        name: Option<String>,
     },
     /// Give the account under `tag` the display name `name`, or with
     /// `--clear` remove it. Needs no node and no reconciliation.
@@ -391,17 +388,15 @@ pub const HELP: &str = "\
 tawara --dir <DIR> [--node <URL>] [--allow-plaintext-node] <command>
 tawara -h | --help | help
 
-  create [--from-phrase] [--name <name>]   make the store and account 0. Generates a
+  create [--from-phrase]                   make the store and account 0. Generates a
                                            24-word phrase and shows it ONCE, or reads
-                                           one you already have. --name labels the
-                                           account. Needs no chain
-  add [--account <N>] [--name <name>]      store account N before it is funded: fund,
-                                           label and share its address now, and it
-                                           becomes an ordinary account the moment the
-                                           chain first shows it. Without --account N,
-                                           N is the highest stored index plus one.
-                                           --name labels the account. Needs no chain
-                                           and works offline
+                                           one you already have. Needs no chain
+  add [--account <N>]                      store account N before it is funded: fund
+                                           and share its address now, and it becomes
+                                           an ordinary account the moment the chain
+                                           first shows it. Without --account N, N is
+                                           the highest stored index plus one. Needs
+                                           no chain and works offline
   rename <tag> <name> | rename --clear <tag>
                                            give an account a display name, or remove
                                            it. Any UTF-8 text of 1 to 128 bytes, no
@@ -1507,14 +1502,13 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgv, Usage> {
             Command::Archive { tag, archived: false }
         }
         "create" => {
-            reject_unknown_flags(&rest, &["--name"], &["--from-phrase"])?;
+            reject_unknown_flags(&rest, &[], &["--from-phrase"])?;
             Command::Create {
                 from_phrase: bare_flag(&rest, "--from-phrase"),
-                name: text_flag(&rest, "--name")?.map(str::to_owned),
             }
         }
         "add" => {
-            reject_unknown_flags(&rest, &["--account", "--name"], &[])?;
+            reject_unknown_flags(&rest, &["--account"], &[])?;
             let account = match u64_flag(&rest, "--account")? {
                 None => None,
                 Some(n) => match u32::try_from(n) {
@@ -1522,8 +1516,7 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgv, Usage> {
                     Err(_) => return Err(Usage(format!("--account: {n} is out of range"))),
                 },
             };
-            let name = text_flag(&rest, "--name")?.map(str::to_owned);
-            Command::Add { account, name }
+            Command::Add { account }
         }
         "rename" => {
             let tag = leading_tag(&rest, "rename")?;

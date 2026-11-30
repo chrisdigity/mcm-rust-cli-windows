@@ -196,8 +196,8 @@ pub fn decide<M: Medium, T: Transport>(
         Command::Restore { account, scan_to } => {
             return before_the_gate(cmd_restore(store, &client, master, *account, *scan_to))
         }
-        Command::Add { account, name } => {
-            return before_the_gate(cmd_add(store, master, *account, name.as_deref()))
+        Command::Add { account } => {
+            return before_the_gate(cmd_add(store, master, *account))
         }
         Command::Rename { tag, name } => {
             return before_the_gate(cmd_rename(store, tag, name.as_deref()))
@@ -766,19 +766,13 @@ fn cmd_archive<M: Medium>(mut store: Keystore<M>, tag: &Tag, archived: bool) -> 
     }
 }
 
-/// `add [--account N] [--name <name>]`: derive account N from the store's
-/// master and store it, before it is funded. Needs no node.
+/// `add [--account N]`: derive account N from the store's master and store
+/// it, before it is funded. Needs no node.
 ///
 /// The index defaults to the highest stored derived account index plus one.
-/// The write path, duplicate pre-check and name included, is
-/// `add::add_derived`'s; this command only picks the index and shapes the
-/// outcome.
-fn cmd_add<M: Medium>(
-    mut store: Keystore<M>,
-    master: Option<&Secret<SEED_LEN>>,
-    account: Option<u32>,
-    name: Option<&str>,
-) -> Outcome {
+/// The write path, duplicate pre-check included, is `add::add_derived`'s;
+/// this command only picks the index and shapes the outcome.
+fn cmd_add<M: Medium>(mut store: Keystore<M>, master: Option<&Secret<SEED_LEN>>, account: Option<u32>) -> Outcome {
     let Some(m) = master else {
         return Outcome::NoMasterSeed;
     };
@@ -789,7 +783,7 @@ fn cmd_add<M: Medium>(
             Err(e) => return Outcome::Failed(e),
         },
     };
-    match add::add_derived(&mut store, index, m, name) {
+    match add::add_derived(&mut store, index, m) {
         Ok(add::Stored::Added(added)) => Outcome::Added(added),
         Ok(add::Stored::AlreadyStored {
             account,

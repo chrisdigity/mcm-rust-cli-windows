@@ -1537,7 +1537,7 @@ fn tag_destination() -> String {
 /// destination, the address and the awaiting note, and asks no node.
 #[test]
 fn add_defaults_to_the_highest_stored_index_plus_one() {
-    let (dir, r) = run_on_keeping("cli-add-default", Chain::new(&[]), &Command::Add { account: None, name: None });
+    let (dir, r) = run_on_keeping("cli-add-default", Chain::new(&[]), &Command::Add { account: None });
     assert_eq!(r.code, Code::Ok, "add refused:\n{}", r.text);
     let tag1 = mochimo_crypto::derive::derive_account_tag(&master(), 1);
     let dest1 = mochimo_crypto::addr::tag_to_base58(&tag1).unwrap_or_else(|e| panic!("{e}"));
@@ -1567,7 +1567,7 @@ fn add_defaults_to_the_highest_stored_index_plus_one() {
 #[test]
 fn add_takes_an_explicit_index_and_refuses_one_already_stored() {
     // An explicit index is stored as asked.
-    let r0 = run_on("cli-add-explicit-0", Chain::new(&[]), &Command::Add { account: Some(5), name: None });
+    let r0 = run_on("cli-add-explicit-0", Chain::new(&[]), &Command::Add { account: Some(5) });
     assert_eq!(r0.code, Code::Ok, "add --account 5 refused:\n{}", r0.text);
     assert_says(&r0, "added account 5", "the explicit index");
     // The default then follows the explicit index: 5 + 1. The store here is
@@ -1577,7 +1577,7 @@ fn add_takes_an_explicit_index_and_refuses_one_already_stored() {
         let mut ks = Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
         let _ = ks.adopt_master(&master()).unwrap_or_else(|e| panic!("{e}"));
         ks.add(Account::derive(&master(), 5)).unwrap_or_else(|e| panic!("{e}"));
-        let r = cli::run(ks, MeshClient::new(Chain::new(&[])), &Command::Add { account: None, name: None });
+        let r = cli::run(ks, MeshClient::new(Chain::new(&[])), &Command::Add { account: None });
         (dir, r)
     };
     drop(dir1);
@@ -1588,7 +1588,7 @@ fn add_takes_an_explicit_index_and_refuses_one_already_stored() {
     let r2 = run_on(
         "cli-add-dup",
         Chain::new(&[]),
-        &Command::Add { account: Some(0), name: None },
+        &Command::Add { account: Some(0) },
     );
     assert_eq!(r2.code, Code::Refused, "a duplicate add did not refuse:\n{}", r2.text);
     assert_says(&r2, "already in this store", "the duplicate refusal");
@@ -1597,7 +1597,7 @@ fn add_takes_an_explicit_index_and_refuses_one_already_stored() {
     // A store with no master cannot derive, and says so.
     let dir3 = ScratchDir::new("cli-add-nomaster");
     let ks3 = Keystore::create(dir3.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
-    let r3 = cli::run(ks3, MeshClient::new(Chain::new(&[])), &Command::Add { account: None, name: None });
+    let r3 = cli::run(ks3, MeshClient::new(Chain::new(&[])), &Command::Add { account: None });
     assert_eq!(r3.code, Code::Refused, "{}", r3.text);
     assert_says(&r3, "no master seed", "the no-master refusal");
 }
@@ -1972,7 +1972,7 @@ fn add_asks_no_node() {
     let chain = Chain::new(&[]);
     let calls = chain.call_count();
     let (_dir, ks) = store("cli-add-silent");
-    let r = cli::run(ks, MeshClient::new(chain), &Command::Add { account: None, name: None });
+    let r = cli::run(ks, MeshClient::new(chain), &Command::Add { account: None });
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert_eq!(calls.get(), 0, "add dialed the node {} time(s)", calls.get());
 }
@@ -2509,7 +2509,6 @@ fn create_here(dir: &std::path::Path, words: &str) -> mochimo_crypto::Result<cre
         keystore_harness::TEST_PASSWORD_STR,
         keystore_harness::TEST_SALT,
         keystore_harness::TEST_NONCE_SEED,
-        None,
     )
 }
 
@@ -2623,7 +2622,6 @@ fn create_refuses_a_short_password_and_writes_nothing() {
         &wide,
         keystore_harness::TEST_SALT,
         keystore_harness::TEST_NONCE_SEED,
-        None,
     )
     .err();
     assert!(
@@ -2663,7 +2661,6 @@ fn create_refuses_a_short_password_and_writes_nothing() {
         &at_floor,
         keystore_harness::TEST_SALT,
         keystore_harness::TEST_NONCE_SEED,
-        None,
     )
     .unwrap_or_else(|e| panic!("{MIN_PASSWORD_LEN} accented characters were refused by the library entry point: {e}"));
     assert!(dir2.path().join("accounts.mks").exists(), "the control wrote no store");
@@ -2698,7 +2695,6 @@ fn orchestrate_refuses_a_short_password_before_a_phrase_exists() {
     let r = create_cmd::orchestrate(
         &target,
         false,
-        None,
         || {
             *taken.borrow_mut() = true;
             Ok(zeroize::Zeroizing::new(test_create_entropy()))
@@ -3066,7 +3062,6 @@ fn create_without_a_terminal_writes_nothing_and_shows_no_phrase() {
     let r = create_cmd::orchestrate(
         &target,
         false,
-        None,
         || {
             *taken.borrow_mut() = true;
             Ok(zeroize::Zeroizing::new(test_create_entropy()))
@@ -3130,7 +3125,6 @@ fn create_from_phrase_warns_about_the_derivation_scheme_before_any_read() {
     let r = create_cmd::orchestrate(
         dir.path(),
         true,
-        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || Ok(Recorder::new(log, Vec::new())),
     );
@@ -3184,7 +3178,6 @@ fn create_with_a_terminal_writes_the_store_and_shows_the_phrase_once() {
     let r = create_cmd::orchestrate(
         &target,
         false,
-        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || {
             Ok(Recorder::new(log, password_then(vec![answer])))
@@ -3229,7 +3222,6 @@ fn a_wrong_confirmation_refuses_and_leaves_nothing_on_disk() {
     let r = create_cmd::orchestrate(
         &target,
         false,
-        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || {
             Ok(Recorder::new(log, password_then(vec!["abandon abandon abandon".into()])))
@@ -3282,7 +3274,6 @@ fn a_display_that_fails_refuses_with_nothing_written() {
     let r = create_cmd::orchestrate(
         &target,
         false,
-        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || {
             Ok(Mute {
@@ -3342,7 +3333,6 @@ fn a_refused_phrase_leaves_nothing_on_disk() {
     let r = create_cmd::orchestrate(
         dir2.path(),
         true,
-        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || Ok(Recorder::new(log, password_then(vec![bad.clone()]))),
     );
@@ -4086,7 +4076,6 @@ fn a_wrong_confirmation_names_the_route_back_and_no_destination() {
     let r = create_cmd::orchestrate(
         &target,
         false,
-        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || Ok(Recorder::new(log, password_then(vec!["abandon abandon abandon".into()]))),
     );
@@ -4132,7 +4121,6 @@ fn the_confirmation_is_read_visibly_and_a_supplied_phrase_is_not() {
     let r = create_cmd::orchestrate(
         dir.path(),
         false,
-        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || Ok(Recorder::watching(log, password_then(vec![expected_confirmation()]), rl)),
     );
@@ -4171,7 +4159,6 @@ fn the_confirmation_is_read_visibly_and_a_supplied_phrase_is_not() {
     let r2 = create_cmd::orchestrate(
         dir2.path(),
         true,
-        None,
         || Ok(zeroize::Zeroizing::new(test_create_entropy())),
         || Ok(Recorder::watching(log2, password_then(vec![phrase.expose().to_string()]), rl2)),
     );
@@ -9224,99 +9211,45 @@ fn rename_refuses_an_unknown_tag_and_a_rule_breaking_name() {
     assert_says(&r3, "control byte", "the control byte");
 }
 
-/// `add --name` labels the account from birth; `balance` shows the name on
-/// the awaiting row and the accounts listing shows it too. The name
-/// survives a reopen.
+/// `--name` on `add` is refused as an unknown flag at parse level: naming is
+/// isolated to `rename` (ADR 0005), so `add` stores an unnamed account and
+/// the operator labels it afterwards with `rename`. The refusal is a usage
+/// error (exit 1) before any store is opened, so nothing is stored and no
+/// validator runs.
 #[test]
-fn add_names_the_account_and_the_listings_show_it() {
-    let (dir, r) = run_on_keeping(
-        "cli-add-named",
-        Chain::new(&[]),
-        &Command::Add { account: None, name: Some("receive".into()) },
-    );
-    assert_eq!(r.code, Code::Ok, "add --name refused:\n{}", r.text);
-    let tag1 = mochimo_crypto::derive::derive_account_tag(&master(), 1);
-    let balance = run_prepared(&dir, Chain::new(&[]), &Command::Balance { show_archived: false });
-    assert_eq!(balance.code, Code::Ok, "{}", balance.text);
-    assert_says(&balance, "name receive", "the balance row's name");
-    assert!(balance.text.contains(&tag_destination()), "the balance row lost the destination:\n{}", balance.text);
-    let listing = run_prepared(&dir, Chain::new(&[]), &Command::Address { tag: None, account: None });
-    assert_eq!(listing.code, Code::Ok, "{}", listing.text);
-    assert_says(&listing, "name receive", "the accounts listing's name");
-    let ks = reopen("cli add named readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(
-        ks.display_name(&tag1).unwrap_or_else(|e| panic!("{e}")),
-        Some("receive".to_owned()),
-        "the name did not survive the reopen"
-    );
+fn add_refuses_the_name_flag_at_parse_level() {
+    let forms = [
+        vec!["--dir", "d", "add", "--name", "receive"],
+        vec!["--dir", "d", "add", "--account", "0", "--name", "receive"],
+        vec!["--dir", "d", "--node", "http://127.0.0.1:8080", "add", "--name", "receive"],
+    ];
+    for a in &forms {
+        match args::parse(&argv(a)) {
+            Err(u) => assert!(
+                u.0.contains("unexpected argument `--name`"),
+                "`add --name` was refused for another reason: {}",
+                u.0
+            ),
+            Ok(p) => panic!("`{a:?}` parsed: {p:?}"),
+        }
+    }
 }
 
-/// `add --name` with a name the rules refuse is refused and stores nothing.
+/// `--name` on `create` is refused as an unknown flag at parse level: naming
+/// is isolated to `rename` (ADR 0005), so `create` makes account 0 and never
+/// labels it. The refusal is a usage error (exit 1) before any store is
+/// opened, so no phrase is shown and no store is written.
 #[test]
-fn add_refuses_a_rule_breaking_name_and_stores_nothing() {
-    let (dir, r) = run_on_keeping(
-        "cli-add-bad-name",
-        Chain::new(&[]),
-        &Command::Add { account: None, name: Some("bad\tname".into()) },
-    );
-    assert_eq!(r.code, Code::Refused, "the control byte was not refused:\n{}", r.text);
-    assert_says(&r, "control byte", "the control byte");
-    let tag1 = mochimo_crypto::derive::derive_account_tag(&master(), 1);
-    let ks = reopen("cli add bad name readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
-    assert!(
-        ks.view(&tag1).unwrap_or_else(|e| panic!("{e}")).is_none(),
-        "a refused add stored the account anyway"
-    );
-}
-
-/// `create --name` labels account 0 from birth, and the store's account
-/// carries it after a reopen.
-#[test]
-fn create_names_account_zero() {
-    let dir = ScratchDir::new("cli-create-named");
-    create_cmd::create(
-        dir.path(),
-        &test_phrase(),
-        keystore_harness::TEST_PASSWORD_STR,
-        keystore_harness::TEST_SALT,
-        keystore_harness::TEST_NONCE_SEED,
-        Some("cold storage"),
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
-    let ks = reopen("cli create named readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
-    let phrase_master = mochimo_crypto::mnemonic::master_seed_from_phrase(&test_phrase(), "")
-        .unwrap_or_else(|e| panic!("{e}"));
-    let tag0 = mochimo_crypto::derive::derive_account_tag(&phrase_master, 0);
-    assert_eq!(
-        ks.display_name(&tag0).unwrap_or_else(|e| panic!("{e}")),
-        Some("cold storage".to_owned()),
-        "the name did not survive the reopen"
-    );
-}
-
-/// `create --name` with a name the rules refuse is refused before a phrase
-/// is generated or shown, so nothing is wasted.
-#[test]
-fn create_refuses_a_rule_breaking_name_before_the_phrase() {
-    let dir = ScratchDir::new("cli-create-bad-name");
-    let taken = std::cell::RefCell::new(false);
-    let shown: Rc<RefCell<Vec<String>>> = Default::default();
-    let shown2 = shown.clone();
-    let r = create_cmd::orchestrate(
-        dir.path(),
-        false,
-        Some("bad\tname"),
-        || {
-            *taken.borrow_mut() = true;
-            Ok(zeroize::Zeroizing::new(test_create_entropy()))
-        },
-        || Ok(Recorder::new(shown2, vec![])),
-    );
-    assert_eq!(r.code, Code::Refused, "the control byte was not refused:\n{}", r.text);
-    assert_says(&r, "control byte", "the control byte");
-    assert!(!*taken.borrow(), "the entropy was drawn for a refused create");
-    assert!(shown.borrow().is_empty(), "a phrase was shown for a refused create");
-    assert!(!dir.path().exists(), "a refused create left a store behind");
+fn create_refuses_the_name_flag_at_parse_level() {
+    let a = ["--dir", "d", "create", "--name", "cold storage"];
+    match args::parse(&argv(&a)) {
+        Err(u) => assert!(
+            u.0.contains("unexpected argument `--name`"),
+            "`create --name` was refused for another reason: {}",
+            u.0
+        ),
+        Ok(p) => panic!("`{a:?}` parsed: {p:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
