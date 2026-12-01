@@ -3076,9 +3076,7 @@ fn spend_state_is_never_observed_half_advanced() {
             .unwrap_or_else(|| panic!("interruption point {k}: derived account vanished"));
         assert_eq!(derived.wots_index.get(), 5, "interruption point {k}: the sibling account moved");
         let mut roots = 0;
-        let exported = ks.into_records().unwrap_or_else(|e| panic!("{e}"));
-        assert!(exported.unreadable.is_empty(), "interruption point {k}: unreadable records appeared: {:?}", exported.unreadable);
-        for r in exported.records {
+        for r in ks.into_records().unwrap_or_else(|e| panic!("{e}")) {
             match r {
                 AccountRecord::Imported { root, .. } => {
                     assert_eq!(root.expose(), &ROOT, "interruption point {k}: the root did not survive");
@@ -7992,12 +7990,12 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "assert_eq!",
-        8,
+        9,
         "inside the #[cfg(test)] unit-test module: the \
          premise generation, the generation a fresh open reads after the \
-         failed application, the position it reads, the export list's count, \
-         the healthy record's tag and position, and the locked item's tag and \
-         reason.",
+         failed application, the position it reads, the refusal's one-account \
+         list, the export list's count, the healthy record's tag and \
+         position, and the locked item's tag and reason.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
@@ -8083,13 +8081,14 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "panic!",
-        15,
+        17,
         "same #[cfg(test)] module: `unwrap_or_else(|e| panic!(..))` on the \
          steps that must succeed around the one that must fail -- create, \
          add, the generation reads, the reopen and the view -- and the \
-         export test's create, two adds, open and consume, plus its guards: \
-         the fresh open not poisoned, the healthy account exporting as its \
-         own record, and the locked account exporting as a locked item.",
+         export test's create, two adds, two opens and its two consumes, \
+         plus its guards: the fresh open not poisoned, the strict export \
+         refusing, the merged list holding exactly one record and one locked \
+         item, and each item exporting as the shape its account had.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/medium.rs",

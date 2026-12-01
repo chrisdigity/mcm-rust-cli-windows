@@ -121,6 +121,16 @@ pub enum Error {
     },
     /// Another live process holds the keystore lock.
     Locked,
+    /// An export ([`crate::keystore::Keystore::into_records`]) refused: the
+    /// store's own reading is fine, but `accounts` names every account whose
+    /// authenticated record has no safe meaning this build can convert, each
+    /// with the lock's reason. Data, not damage: the accounts are locked,
+    /// read-only paths stay open for them and metadata writes work on them,
+    /// so a caller repairs them and retries. Distinct from [`Error::Locked`],
+    /// which is the keystore's held file lock.
+    LockedAccounts {
+        accounts: Vec<crate::keystore::LockedAccount>,
+    },
     /// The keystore directory has no snapshot. An absent file is never
     /// treated as an empty store.
     Missing,
@@ -669,6 +679,22 @@ impl fmt::Display for Error {
                 "another wallet process holds keystore.lock; the lock releases when that \
                  process exits -- do not delete the file",
             ),
+            Error::LockedAccounts { accounts } => {
+                write!(
+                    f,
+                    "export refused: {} account(s) are locked -- their records hold no safe \
+                     meaning this build can convert, so no records left the store:",
+                    accounts.len(),
+                )?;
+                for account in accounts {
+                    write!(f, "\n  0x{} -- {}", hex_tag(&account.tag), account.reason)?;
+                }
+                f.write_str(
+                    "\nThe store read fine and its reading is unchanged; repair the locked \
+                     accounts and retry, or call into_records_best_effort to proceed with the \
+                     records the store did convert and the locked accounts as items.",
+                )
+            }
             Error::Missing => f.write_str(
                 "keystore directory has no snapshot; an absent file is not an empty store \
                  (use create only for a genuinely new keystore)",
