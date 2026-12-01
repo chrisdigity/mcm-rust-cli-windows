@@ -12,11 +12,12 @@
 //! No command holds a `Wallet` and a mutable `Keystore` at once. The commands
 //! that hold a mutable store ([`create`], [`add`], [`names`], [`restore`] and
 //! [`reconcile`]) never name a signer or a `Wallet`; every other command
-//! takes a `Wallet`, whose store is reachable only by shared reference (the
-//! wallet's own `store_mut` is for library consumers, and the containment
-//! scan forbids the CLI from taking it). `status` and `reconcile` run before
-//! a `Wallet` exists because `Wallet::open` refuses a store with a
-//! divergence.
+//! takes a `Wallet`, whose store is reachable only by shared reference, the
+//! write route for library callers being the wallet's named metadata methods
+//! (`set_display_name`, `clear_display_name`, `set_meta`, `remove_meta` and
+//! `set_archived`). `status` and `reconcile` run before a `Wallet` exists,
+//! because `Wallet::open` partitions the store and refuses only when every
+//! account is unexplained.
 //!
 //! Commands return a rendered [`Report`] rather than a signature-bearing
 //! type.
