@@ -323,7 +323,12 @@ enum State {
 /// all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockedAccount {
+    /// The locked account's tag: the name a repair path finds the record
+    /// by. [`Keystore::locks`] pairs it with the reason.
     pub tag: Tag,
+    /// The reason the account is locked: the lock's own static string, in
+    /// the shape [`Keystore::locks`] reports. The taxonomy's meaning of
+    /// locked is the struct's doc above, not this field's.
     pub reason: &'static str,
 }
 
@@ -1948,8 +1953,9 @@ impl<M: Medium> Keystore<M> {
         Ok(meta.get(tag).and_then(|entries| entries.get(key)).cloned())
     }
 
-    /// Consume the handle into per-slot export items, in store position
-    /// order: every unlocked account's record as an `Ok` item and every
+    /// Consume the handle into per-slot export items in the store's
+    /// canonical order, tag order (`slots` is a `BTreeMap` keyed by tag):
+    /// every unlocked account's record as an `Ok` item and every
     /// locked account inline as an `Err` item carrying [`LockedAccount`].
     /// The one conversion both export methods run, so the two cannot
     /// disagree about what is locked.
@@ -1979,11 +1985,11 @@ impl<M: Medium> Keystore<M> {
         }
     }
 
-    /// Consume the handle into one merged list in store position order:
-    /// every unlocked account's record as an `Ok` item, every locked account
-    /// inline as an `Err` item at its store position, carrying
-    /// [`LockedAccount`]. One iteration handles both, and neither path drops
-    /// a locked account silently.
+    /// Consume the handle into one merged list in the store's canonical
+    /// order, tag order: every unlocked account's record as an `Ok` item,
+    /// every locked account inline as an `Err` item at its slot's place
+    /// in that order, carrying [`LockedAccount`]. One iteration handles
+    /// both, and neither path drops a locked account silently.
     ///
     /// The counterpart of [`Self::into_records`] for a caller that must
     /// proceed with partial data and says so at the call site. The same
@@ -2140,8 +2146,9 @@ mod tests {
     }
 
     /// `into_records` refuses a store with a locked account, naming every
-    /// one with its reason; `into_records_best_effort` returns the merged
-    /// positional list with the locked account inline at its store position.
+    /// one with its reason; `into_records_best_effort` returns one merged
+    /// list in the store's canonical order, tag order, with the locked
+    /// account inline at its slot's place in that order.
     /// Built by hand here because no writer produces a locked slot; the
     /// sealed-image seam covers the parse that makes one.
     #[test]
@@ -2205,7 +2212,8 @@ mod tests {
             }],
             "the refusal did not name the locked account with its reason"
         );
-        // The best-effort contract: one merged list in store position order.
+        // The best-effort contract: one merged list in the store's
+        // canonical order, tag order.
         let mut ks = Keystore::open(
             &dir,
             &Unlock {
@@ -2223,8 +2231,9 @@ mod tests {
             2,
             "a two-account store exported a different count of items"
         );
-        // The list is positional: the store's slots are keyed by tag, so the
-        // item at index 0 is whichever tag sorts first.
+        // The list is in tag order, the store's canonical order: the slots
+        // are keyed by tag, so the item at index 0 is whichever tag sorts
+        // first.
         let (healthy_item, locked_item) = if healthy_tag < locked_tag {
             (&items[0], &items[1])
         } else {
