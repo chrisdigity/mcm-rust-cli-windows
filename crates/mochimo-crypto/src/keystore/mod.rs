@@ -324,6 +324,21 @@ pub struct ExportedRecords {
     pub unreadable: Vec<(Tag, &'static str)>,
 }
 
+/// An account whose authenticated record has no safe meaning this build can
+/// convert: the export's vocabulary for one. [`Keystore::into_records_best_effort`]
+/// marks each locked account inline in its list.
+///
+/// The account is locked, not lost: its record rides the store verbatim
+/// until the rollback walk repairs it, read-only paths stay open for it, and
+/// metadata edits work on it. A locked account is data in the export's
+/// answer, never an error -- the error means the store could not be read at
+/// all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockedAccount {
+    pub tag: Tag,
+    pub reason: &'static str,
+}
+
 /// The keystore handle. Exclusive writer: by the lock across processes and by
 /// `&mut self` within one. No `Clone` (two handles would be two writers), no
 /// `Default`, no `PartialEq`.
@@ -1945,6 +1960,59 @@ impl<M: Medium> Keystore<M> {
         Ok(meta.get(tag).and_then(|entries| entries.get(key)).cloned())
     }
 
+    /// Consume the handle into per-slot export items, in store position
+    /// order: every unlocked account's record as an `Ok` item and every
+    /// locked account inline as an `Err` item carrying [`LockedAccount`].
+    /// The one conversion both export methods run, so the two cannot
+    /// disagree about what is locked.
+    ///
+    /// # Errors
+    ///
+    /// The handle was poisoned: the store could not be read at all.
+    fn into_items(self) -> Result<Vec<core::result::Result<AccountRecord, LockedAccount>>> {
+        match self.state {
+            State::Live { slots, .. } => Ok(slots
+                .into_iter()
+                .map(|(tag, s)| match s.account {
+                    Some(account) => Ok(account.to_record()),
+                    None => Err(LockedAccount {
+                        tag,
+                        reason: s
+                            .lock
+                            .as_ref()
+                            .map(|lock| lock.reason)
+                            .unwrap_or("the record holds no account this build can convert"),
+                    }),
+                })
+                .collect::<Vec<_>>()),
+            State::Poisoned(first) => Err(Error::Poisoned {
+                first: Box::new(first),
+            }),
+        }
+    }
+
+    /// Consume the handle into one merged list in store position order:
+    /// every unlocked account's record as an `Ok` item, every locked account
+    /// inline as an `Err` item at its store position, carrying
+    /// [`LockedAccount`]. One iteration handles both, and neither path drops
+    /// a locked account silently.
+    ///
+    /// The counterpart of [`Self::into_records`] for a caller that must
+    /// proceed with partial data and says so at the call site. The same
+    /// conversion as the strict method ([`Self::into_items`]), so the two
+    /// cannot disagree about what is locked. The lock is released when the
+    /// handle drops.
+    ///
+    /// # Errors
+    ///
+    /// The handle was poisoned: the store could not be read at all. A
+    /// locked account is an `Err` item, never this error.
+    pub fn into_records_best_effort(
+        self,
+    ) -> Result<Vec<core::result::Result<AccountRecord, LockedAccount>>> {
+        self.into_items()
+    }
+
     /// Consume the handle into its records: the only path by which key
     /// material leaves a keystore, like `Account::to_record`. The lock is
     /// released when the handle drops.
@@ -2084,15 +2152,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `into_records` reports the records it cannot convert instead of
-    /// dropping them: a slot whose kind this build does not read has no
-    /// `Account`, and its tag comes back beside the records with the lock's
-    /// reason, in `locks`' shape. Built by hand here because no writer
-    /// produces an unreadable slot; the sealed-image seam covers the parse
-    /// that makes one.
+    /// `into_records_best_effort` returns one merged positional list: the
+    /// unlocked accounts' records as `Ok` items and the locked accounts
+    /// inline as `Err` items, each at its store position, so one iteration
+    /// handles both and nothing is dropped without a record. Built by hand
+    /// here because no writer produces a locked slot; the sealed-image seam
+    /// covers the parse that makes one.
     #[test]
-    fn into_records_reports_the_records_it_cannot_convert() {
-        let dir = scratch("into-records-unreadable");
+    fn into_records_best_effort_returns_the_records_with_the_locked_account_inline() {
+        let dir = scratch("into-records-locked");
         let init = Init {
             password: PASSWORD,
             salt: [3u8; SALT_LEN],
@@ -2101,9 +2169,11 @@ mod tests {
         };
         let mut ks = Keystore::create(&dir, &init).unwrap_or_else(|e| panic!("{e}"));
         let master = Secret::new([7u8; SEED_LEN]);
-        let account = Account::derive(&master, 0);
-        let tag = account.tag();
-        ks.add(account).unwrap_or_else(|e| panic!("{e}"));
+        let locked = Account::derive(&master, 0);
+        let healthy = Account::derive(&master, 1);
+        let (locked_tag, healthy_tag) = (locked.tag(), healthy.tag());
+        ks.add(locked).unwrap_or_else(|e| panic!("{e}"));
+        ks.add(healthy).unwrap_or_else(|e| panic!("{e}"));
         drop(ks);
         let mut ks = Keystore::open(
             &dir,
@@ -2116,7 +2186,7 @@ mod tests {
         match &mut ks.state {
             State::Live { slots, .. } => {
                 slots.insert(
-                    tag,
+                    locked_tag,
                     Slot {
                         account: None,
                         pending: None,
@@ -2131,15 +2201,33 @@ mod tests {
             }
             State::Poisoned { .. } => panic!("a fresh open is not poisoned"),
         }
-        let exported = ks.into_records().unwrap_or_else(|e| panic!("{e}"));
-        assert!(
-            exported.records.is_empty(),
-            "a store whose one slot is unreadable yielded a record"
-        );
+        let items = ks
+            .into_records_best_effort()
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
-            exported.unreadable,
-            vec![(tag, "the record's kind byte is not one this build reads")],
-            "the unreadable record was not reported beside the records"
+            items.len(),
+            2,
+            "a two-account store exported a different count of items"
+        );
+        // The list is positional: the store's slots are keyed by tag, so the
+        // item at index 0 is whichever tag sorts first.
+        let (healthy_item, locked_item) = if healthy_tag < locked_tag {
+            (&items[0], &items[1])
+        } else {
+            (&items[1], &items[0])
+        };
+        let Ok(AccountRecord::Derived { tag, account_index, .. }) = healthy_item else {
+            panic!("the healthy account did not come back as its own converted record");
+        };
+        assert_eq!(*tag, healthy_tag, "the exported record is not the healthy account's");
+        assert_eq!(*account_index, 1, "the exported record moved its key position");
+        let Err(LockedAccount { tag, reason }) = locked_item else {
+            panic!("the locked account came back as a converted record");
+        };
+        assert_eq!(*tag, locked_tag, "the locked item named the wrong account");
+        assert_eq!(
+            *reason, "the record's kind byte is not one this build reads",
+            "the locked item did not carry the lock's reason"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

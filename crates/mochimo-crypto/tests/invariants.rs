@@ -7992,20 +7992,20 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "assert_eq!",
-        4,
+        8,
         "inside the #[cfg(test)] unit-test module: the \
          premise generation, the generation a fresh open reads after the \
-         failed application, the position it reads, and `into_records`'s \
-         equality on the unreadable pair it reports.",
+         failed application, the position it reads, the export list's count, \
+         the healthy record's tag and position, and the locked item's tag and \
+         reason.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "assert!",
-        3,
+        2,
         "same #[cfg(test)] module: the application's refusal is the Range \
-         `advance_to` gives, the handle's next call is Poisoned -- the \
-         assertion the item exists for -- and `into_records`'s empty-records \
-         check on a store whose one slot is unreadable.",
+         `advance_to` gives, and the handle's next call is Poisoned -- the \
+         assertion the item exists for.",
     ),
     (
         "crates/mochimo-crypto/src/cli/args.rs",
@@ -8083,12 +8083,13 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "panic!",
-        12,
+        15,
         "same #[cfg(test)] module: `unwrap_or_else(|e| panic!(..))` on the \
          steps that must succeed around the one that must fail -- create, \
-         add, the generation reads, the reopen and the view -- and \
-         `into_records`' test, whose create, add, open and consume must \
-         succeed and whose fresh open must not be poisoned.",
+         add, the generation reads, the reopen and the view -- and the \
+         export test's create, two adds, open and consume, plus its guards: \
+         the fresh open not poisoned, the healthy account exporting as its \
+         own record, and the locked account exporting as a locked item.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/medium.rs",
