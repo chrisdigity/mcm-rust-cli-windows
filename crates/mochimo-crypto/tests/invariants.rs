@@ -9751,7 +9751,8 @@ fn impl_block(code: &str, header: &str) -> String {
 /// * each store-writing name is permitted only in the pre-gate module that
 ///   owns it: `add` in `create`, `restore` and `add` (the account it writes
 ///   is an ordinary record, and the wallet partitions it at open),
-///   `Keystore::create` in `create`, and `advance_after_operator_review` and
+///   `Keystore::create` in `create`, the display-name accessors in `rename`,
+///   and `advance_after_operator_review` and
 ///   `rollback_after_operator_review` (the routes from a report to a moved
 ///   index) in `reconcile`;
 /// * every pre-gate module (`create`, `add`, `address`, `discover`,
@@ -9789,14 +9790,8 @@ fn the_cli_cannot_reach_around_the_wallet() {
     );
 
     /// Forbidden in every CLI file, with why.
-    ///
-    /// `.store_mut(` is listed since the wallet gained the accessor: a
-    /// pre-gate command holds a store of its own, and a post-wallet command
-    /// goes through the wallet's methods, so no CLI file has a reason to
-    /// take the mutable borrow whose gate judgment it did not make.
-    const FORBIDDEN: [(&str, &str); 8] = [
+    const FORBIDDEN: [(&str, &str); 7] = [
         (".into_parts(", "takes the keystore back out of the gated type"),
-        ("store_mut(", "the wallet's mutable store accessor; the CLI's mutable stores come from `Keystore::open` before the gate"),
         (".persist_advance(", "reserves an index with no plan behind it"),
         (
             ".persist_advance_to(",
@@ -9823,10 +9818,7 @@ fn the_cli_cannot_reach_around_the_wallet() {
         ("advance_after_operator_review(", &["src/cli/reconcile.rs"]),
         ("rollback_after_operator_review(", &["src/cli/reconcile.rs"]),
         ("Keystore::create", &["src/cli/create.rs"]),
-        (
-            ".set_display_name(",
-            &["src/cli/create.rs", "src/cli/add.rs", "src/cli/names.rs"],
-        ),
+        (".set_display_name(", &["src/cli/names.rs"]),
         (".clear_display_name(", &["src/cli/names.rs"]),
     ];
 
@@ -10051,18 +10043,18 @@ fn the_cli_cannot_reach_around_the_wallet() {
         PRE_GATE.len()
     );
 
-    // `store_mut` exists on `Wallet`, for metadata management, and its
-    // danger is fenced: the CLI is forbidden from taking it (a FORBIDDEN row
-    // below), so the only route a command has to a mutable store is still
-    // `Keystore::open`, which the pre-gate commands hold. The read-only
-    // accessor must be present too, so a `wallet.rs` that lost either does
-    // not pass.
+    // The wallet has no mutable store accessor: the named metadata methods
+    // are the write route, and `into_parts` is the one escape. A re-added
+    // `fn store_mut` fails here, in the same change that would re-widen the
+    // interface to a whole-store mutable borrow. The read-only accessor must
+    // be present, so a `wallet.rs` that lost it does not pass either.
     let wallet = all_named("mochimo-crypto/src/wallet.rs");
     assert!(
-        wallet.contains("fn store_mut"),
-        "`Wallet::store_mut` is gone. The keystore's metadata accessors are reachable \
-         from a wallet only through it; a consumer holding a Wallet could not manage \
-         display names without disassembling the wallet."
+        !wallet.contains("fn store_mut"),
+        "`Wallet::store_mut` is back. A mutable store borrow reaches the reservation \
+         and signing methods the reconciliation gate exists to keep from an \
+         accidental caller; metadata and archive writes go through the named \
+         methods."
     );
     assert!(
         wallet.contains("fn store("),

@@ -28,7 +28,7 @@ use mochimo_crypto::account::Account;
 use mochimo_crypto::cli::args::{self, Command, Spend, SpendTo};
 use mochimo_crypto::cli::{self, Code};
 use mochimo_crypto::consts::{ADDR_REF_LEN, ADDR_TAG_LEN, MFEE};
-use mochimo_crypto::keystore::{Figures, KeyAccess, Keystore};
+use mochimo_crypto::keystore::{Figures, KeyAccess, Keystore, MetaKey};
 use mochimo_crypto::mesh::MeshClient;
 use mochimo_crypto::tx::wire::Destination;
 use mochimo_crypto::wallet::Wallet;
@@ -9253,39 +9253,115 @@ fn create_refuses_the_name_flag_at_parse_level() {
 }
 
 // ---------------------------------------------------------------------------
-// the wallet's mutable store access: metadata management from a wallet
+// the wallet's named metadata methods: the write route a wallet exposes
 // ---------------------------------------------------------------------------
 
-/// `Wallet::store_mut` reaches the metadata accessors, and a name written
-/// through it is an ordinary commit that survives a reopen. The reservation
-/// methods are reachable too, which is why the CLI is forbidden from this
-/// route and library consumers are not.
+/// The named metadata methods are the wallet's write route: a name written
+/// through them is an ordinary commit that survives a reopen, and a custom
+/// key round-trips through the same route. A locked account accepts the edit
+/// while an archive edit on that account still refuses, and an
+/// awaiting-balance account is labeled before it is funded. The reservation
+/// and signing methods are reachable through none of them.
 #[test]
-fn the_wallets_mutable_store_manages_metadata() {
-    let (dir, ks) = store("wallet-store-mut");
+fn the_wallets_named_methods_manage_metadata() {
     let m = master();
+
+    // Set through the wallet, survive the reopen; removed through the
+    // wallet, stay gone across the next one.
+    let (dir, ks) = store("wallet-named-methods");
     let mut w = Wallet::open(ks, MeshClient::new(Chain::new(&[])), Some(&m)).unwrap_or_else(|e| panic!("{e}"));
     let _durable = w
-        .store_mut()
         .set_display_name(&TAG, b"held in a wallet")
         .unwrap_or_else(|e| panic!("the metadata edit through the wallet was refused: {e}"));
+    let key = MetaKey::Custom("app-data".to_owned());
+    let _durable = w
+        .set_meta(&TAG, &key, b"for the label printer")
+        .unwrap_or_else(|e| panic!("the custom key was refused: {e}"));
     assert_eq!(
         w.store().display_name(&TAG).unwrap_or_else(|e| panic!("{e}")),
         Some("held in a wallet".to_owned()),
-        "the name set through store_mut is not the one the store answers for"
+        "the name set through the named method is not the one the store answers for"
     );
-    let _durable = w.store_mut().clear_display_name(&TAG).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
-        w.store().display_name(&TAG).unwrap_or_else(|e| panic!("{e}")),
-        None,
-        "the clear through store_mut did not take"
+        w.store().meta_value(&TAG, &key).unwrap_or_else(|e| panic!("{e}")),
+        Some(b"for the label printer".to_vec()),
+        "the custom key set through the named method did not read back"
     );
     drop(w);
-    let ks = reopen("wallet store mut readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let ks = reopen("wallet named methods readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.display_name(&TAG).unwrap_or_else(|e| panic!("{e}")),
+        Some("held in a wallet".to_owned()),
+        "the name written through the wallet did not survive the reopen"
+    );
+    assert_eq!(
+        ks.meta_value(&TAG, &key).unwrap_or_else(|e| panic!("{e}")),
+        Some(b"for the label printer".to_vec()),
+        "the custom key did not survive the reopen"
+    );
+
+    // The removal routes are as direct as the setting routes.
+    let mut w = Wallet::open(ks, MeshClient::new(Chain::new(&[])), Some(&m)).unwrap_or_else(|e| panic!("{e}"));
+    let _durable = w.clear_display_name(&TAG).unwrap_or_else(|e| panic!("{e}"));
+    let _durable = w.remove_meta(&TAG, &key).unwrap_or_else(|e| panic!("{e}"));
+    drop(w);
+    let ks = reopen("wallet named methods cleared", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
         ks.display_name(&TAG).unwrap_or_else(|e| panic!("{e}")),
         None,
         "the cleared name came back from disk"
+    );
+    assert_eq!(
+        ks.meta_value(&TAG, &key).unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "the removed custom key came back from disk"
+    );
+
+    // A locked account accepts the metadata edit and refuses the archive
+    // edit: the keystore's own gate refuses, and it rides the named method
+    // unchanged (`testdata/README.md` has the capture recipe).
+    const V5_LOCKED: &[u8] = include_bytes!("../testdata/keystore_v5_locked_snapshot.bin");
+    const REASON: &str = "the record claims both an open and a settled block";
+    let dir = ScratchDir::new("wallet-named-methods-locked");
+    drop(Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}")));
+    dir.write_snapshot(V5_LOCKED);
+    let ks = Keystore::open(dir.path(), &keystore_harness::unlock()).unwrap_or_else(|e| panic!("{e}"));
+    // The locked account sits at index 1; the chain answers there, so the
+    // wallet opens with the account reconciled and the lock intact.
+    let mut w = Wallet::open(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(1), 9))])),
+        Some(&m),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        w.set_archived(&TAG, true).err(),
+        Some(mochimo_crypto::Error::UnexpectedState { tag: TAG, reason: REASON }),
+        "an archive edit on a locked account did not refuse with the lock's own error"
+    );
+    let _durable = w
+        .set_display_name(&TAG, b"repairing")
+        .unwrap_or_else(|e| panic!("the metadata edit on a locked account was refused: {e}"));
+    assert_eq!(
+        w.store().display_name(&TAG).unwrap_or_else(|e| panic!("{e}")),
+        Some("repairing".to_owned()),
+        "the edit on the locked account did not take"
+    );
+    drop(w);
+
+    // An awaiting-balance account accepts the edit too: a prepared account
+    // can be labeled before it is funded.
+    let (_dir, ks) = store("wallet-named-methods-awaiting");
+    let mut w = Wallet::open(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])), Some(&m))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(w.is_awaiting_balance(&TAG), "the unfunded account did not partition as awaiting");
+    let _durable = w
+        .set_display_name(&TAG, b"awaiting a deposit")
+        .unwrap_or_else(|e| panic!("the metadata edit on an awaiting account was refused: {e}"));
+    assert_eq!(
+        w.store().display_name(&TAG).unwrap_or_else(|e| panic!("{e}")),
+        Some("awaiting a deposit".to_owned()),
+        "the edit on the awaiting account did not take"
     );
 }
 
