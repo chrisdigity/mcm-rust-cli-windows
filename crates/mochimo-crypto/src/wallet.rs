@@ -71,7 +71,7 @@ use crate::account::{AdvanceReceipt, WotsIndex};
 use crate::addr::{Address, Tag};
 use crate::consts::SEED_LEN;
 use crate::error::{Error, Result};
-use crate::keystore::{KeyAccess, Keystore, Medium, SpendAddresses};
+use crate::keystore::{Durable, KeyAccess, Keystore, MetaKey, Medium, SpendAddresses};
 use crate::mesh::spend::{DustProofOp, PlanBody, SignedTransaction, SpendPlan, ValidatorOp};
 use crate::mesh::{MeshClient, Transport, TxId};
 use crate::recon::{self, AccountStatus, Cancel, Divergence, Progress, Reservation, ScanScope, Unfinished};
@@ -532,6 +532,87 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
     /// takes it owns the judgment the reconciliation gate made.
     pub fn store(&self) -> &Keystore<M> {
         &self.store
+    }
+
+    /// Set the display name of the account under `tag`, durably, replacing
+    /// any name it had. Two accounts may share a name.
+    ///
+    /// The wallet's reconciliation gate does not apply: a metadata edit moves
+    /// no key position and signs nothing, so a locked or an awaiting-balance
+    /// account accepts the edit. Labeling a broken account during repair is
+    /// the point, per the refusal taxonomy's decision on what a lock blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`Keystore::set_display_name`]'s refusals, unchanged: the account's
+    /// absence, the display-name rules for a name they refuse, and the usual
+    /// commit refusals.
+    pub fn set_display_name(&mut self, tag: &Tag, name: &[u8]) -> Result<Durable> {
+        self.store.set_display_name(tag, name)
+    }
+
+    /// Remove the display name of the account under `tag`, durably. The
+    /// account then returns to being identified by its tag alone. Removing a
+    /// name the account does not have commits anyway: this is an ordinary
+    /// commit and the resulting state is the same.
+    ///
+    /// The wallet's reconciliation gate does not apply, as for
+    /// [`Wallet::set_display_name`].
+    ///
+    /// # Errors
+    ///
+    /// [`Keystore::clear_display_name`]'s refusals, unchanged.
+    pub fn clear_display_name(&mut self, tag: &Tag) -> Result<Durable> {
+        self.store.clear_display_name(tag)
+    }
+
+    /// Set the custom meta key `key` under `tag`, durably. A standard key is
+    /// refused here on purpose: standard keys are touchable only through
+    /// their typed accessors, so their validation cannot be bypassed.
+    ///
+    /// The wallet's reconciliation gate does not apply, as for
+    /// [`Wallet::set_display_name`].
+    ///
+    /// # Errors
+    ///
+    /// [`Keystore::set_meta`]'s refusals, unchanged: `Error::StandardMetaKey`
+    /// for a [`MetaKey::Standard`], the account's absence, the custom-name
+    /// rules for a key name the frame refuses, the meta section's size cap,
+    /// and the usual commit refusals.
+    pub fn set_meta(&mut self, tag: &Tag, key: &MetaKey, value: &[u8]) -> Result<Durable> {
+        self.store.set_meta(tag, key, value)
+    }
+
+    /// Remove one custom key under `tag`, durably. Removing a key that is not
+    /// set commits the removal anyway, as an ordinary commit whose resulting
+    /// state is the same. A standard key is refused, as in
+    /// [`Wallet::set_meta`].
+    ///
+    /// The wallet's reconciliation gate does not apply, as for
+    /// [`Wallet::set_display_name`].
+    ///
+    /// # Errors
+    ///
+    /// [`Keystore::remove_meta`]'s refusals, unchanged.
+    pub fn remove_meta(&mut self, tag: &Tag, key: &MetaKey) -> Result<Durable> {
+        self.store.remove_meta(tag, key)
+    }
+
+    /// Set the archive state of the account under `tag`, durably. The flag is
+    /// reversible at any time; an open reservation composes with it, and
+    /// setting the state the account already has commits anyway.
+    ///
+    /// The wallet's reconciliation gate does not apply, as for
+    /// [`Wallet::set_display_name`]. The keystore's own gate still does: it
+    /// refuses a locked account with `Error::UnexpectedState`, because a
+    /// locked record's bytes are preserved verbatim and its archive bit is
+    /// not rewritten until the repair walk lifts the lock.
+    ///
+    /// # Errors
+    ///
+    /// [`Keystore::set_archived`]'s refusals, unchanged.
+    pub fn set_archived(&mut self, tag: &Tag, archived: bool) -> Result<Durable> {
+        self.store.set_archived(tag, archived)
     }
 
     /// Mutable access to the keystore, so metadata is managed without
