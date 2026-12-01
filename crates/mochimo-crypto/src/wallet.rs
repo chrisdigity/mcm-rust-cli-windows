@@ -527,9 +527,22 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
 
     /// Read-only view of the store.
     ///
-    /// The mutable counterpart is [`Wallet::store_mut`], added for metadata
-    /// management; it reaches the reservation methods too, so a caller that
-    /// takes it owns the judgment the reconciliation gate made.
+    /// The write route is the named methods: [`Wallet::set_display_name`],
+    /// [`Wallet::clear_display_name`], [`Wallet::set_meta`],
+    /// [`Wallet::remove_meta`] and [`Wallet::set_archived`]. There is no
+    /// mutable counterpart. The reconciliation gate fences record-changing
+    /// operations; a metadata or archive edit moves no key position and signs
+    /// nothing, which is why those methods run no gate and why a locked or an
+    /// awaiting-balance account accepts an edit.
+    ///
+    /// `resign_reserved` stays reachable through this view on purpose: it is
+    /// a pure, deterministic re-derivation of the signature of an
+    /// already-authorized reservation, it mutates nothing, and
+    /// [`Wallet::resign_pending`] is built on the route. Everything else that
+    /// changes records (`persist_advance`, `persist_advance_to`,
+    /// `persist_rollback_to`, `sign_spend`) is unreachable from a `Wallet`
+    /// held immutably. [`Wallet::into_parts`] remains the one documented
+    /// escape for a caller the wallet's shape does not fit.
     pub fn store(&self) -> &Keystore<M> {
         &self.store
     }
@@ -613,22 +626,6 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
     /// [`Keystore::set_archived`]'s refusals, unchanged.
     pub fn set_archived(&mut self, tag: &Tag, archived: bool) -> Result<Durable> {
         self.store.set_archived(tag, archived)
-    }
-
-    /// Mutable access to the keystore, so metadata is managed without
-    /// disassembling the wallet: display names, and the custom keys the next
-    /// format feature adds, are edited here.
-    ///
-    /// It also reaches everything else a `&mut Keystore` reaches. The
-    /// reservation methods (`persist_advance`, `persist_advance_to`,
-    /// `persist_rollback_to`) refuse on their own terms -- an open
-    /// reservation, a target behind or at the live index -- but the
-    /// reconciliation gate the wallet's own methods call first is NOT here:
-    /// a caller holding this borrow decides for itself whether an account
-    /// that diverged at open should move. That is the price of the access,
-    /// and why the CLI never takes it (the containment scan forbids it).
-    pub fn store_mut(&mut self) -> &mut Keystore<M> {
-        &mut self.store
     }
 
     /// The chain client.
